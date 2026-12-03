@@ -4,12 +4,13 @@ from alembic import context
 from sqlalchemy import create_engine, pool
 
 from app.database import Base, get_database_url
+from app import models  # Register model tables with Base.metadata.
 
 config = context.config
 if config.config_file_name is not None:
     fileConfig(config.config_file_name)
 
-# Import future model modules here so their tables are registered on Base.metadata.
+# Import model modules above so their tables are registered on Base.metadata.
 target_metadata = Base.metadata
 
 
@@ -37,3 +38,4 @@ if context.is_offline_mode():
     run_migrations_offline()
 else:
     run_migrations_online()
+
