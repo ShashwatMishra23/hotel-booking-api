@@ -5,6 +5,7 @@ from sqlalchemy import (
     CheckConstraint,
     DateTime,
     ForeignKey,
+    Index,
     PrimaryKeyConstraint,
     String,
     Text,
@@ -13,6 +14,7 @@ from sqlalchemy import (
     text,
     true,
 )
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.database import Base
@@ -40,7 +42,13 @@ class DailyInventory(Base):
     capacity: Mapped[int]
     reserved: Mapped[int] = mapped_column(server_default=text("0"))
 
-DEVELOPMENT_CLIENT_ID = "development-client"
+
+class Partner(Base):
+    __tablename__ = "partners"
+    __table_args__ = (UniqueConstraint("credential_hash", name="uq_partners_credential_hash"),)
+
+    id: Mapped[str] = mapped_column(String(100), primary_key=True)
+    credential_hash: Mapped[str | None] = mapped_column(String(64))
 
 
 class BookingRequest(Base):
@@ -56,7 +64,9 @@ class BookingRequest(Base):
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
-    client_id: Mapped[str] = mapped_column(String(100), server_default=DEVELOPMENT_CLIENT_ID)
+    client_id: Mapped[str] = mapped_column(
+        ForeignKey("partners.id", name="fk_booking_requests_partner")
+    )
     idempotency_key: Mapped[str] = mapped_column(String(255))
     request_fingerprint: Mapped[str] = mapped_column(Text)
     room_type_id: Mapped[int] = mapped_column(
@@ -94,3 +104,35 @@ class Reservation(Base):
     quantity: Mapped[int]
     status: Mapped[str] = mapped_column(String(20), server_default="CONFIRMED")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class OutboxEvent(Base):
+    __tablename__ = "outbox_events"
+    __table_args__ = (
+        CheckConstraint(
+            "(booking_request_id IS NOT NULL) <> (reservation_id IS NOT NULL)",
+            name="ck_outbox_events_one_related_record",
+        ),
+        CheckConstraint("attempt_count >= 0", name="ck_outbox_events_attempt_count"),
+        Index(
+            "ix_outbox_events_unpublished",
+            "created_at",
+            "id",
+            postgresql_where=text("published_at IS NULL"),
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    event_type: Mapped[str] = mapped_column(String(100))
+    booking_request_id: Mapped[int | None] = mapped_column(
+        ForeignKey("booking_requests.id", name="fk_outbox_events_booking_request")
+    )
+    reservation_id: Mapped[int | None] = mapped_column(
+        ForeignKey("reservations.id", name="fk_outbox_events_reservation")
+    )
+    payload: Mapped[dict] = mapped_column(JSONB(none_as_null=True))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    attempt_count: Mapped[int] = mapped_column(server_default=text("0"))
+    last_attempt_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_error: Mapped[str | None] = mapped_column(Text)

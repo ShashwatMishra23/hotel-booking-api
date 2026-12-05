@@ -1,19 +1,26 @@
-from collections.abc import Sequence
 from datetime import date, datetime
 from hashlib import sha256
 from os import getenv
 from typing import Annotated, Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Path, Response, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Path, Request, Response, status
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import Select, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from app.auth import get_authenticated_partner_id
+from app.booking_service import (
+    ActiveRoomTypeNotFound,
+    BookingResult,
+    booking_result,
+    lock_inventory,
+    require_active_room_type,
+)
 from app.database import get_db
-from app.models import DEVELOPMENT_CLIENT_ID, BookingRequest, DailyInventory, Reservation, RoomType
+from app.models import BookingRequest, OutboxEvent, Reservation
 
 router = APIRouter()
 MAX_STAY_NIGHTS = 30
@@ -27,11 +34,8 @@ class BookingInput(BaseModel):
     quantity: Annotated[int, Field(strict=True, gt=0, le=MAX_POSTGRES_INTEGER)]
 
 
-class BookingResult(BaseModel):
-    id: int
-    status: Literal["PENDING", "CONFIRMED", "REJECTED", "NEEDS_REVIEW"]
-    reservation_id: int | None
-    rejection_reason: str | None
+class BookingSubmission(BookingResult):
+    status_url: str = Field(description="Path to the booking request's current status")
 
 
 class ReservationDetails(BaseModel):
@@ -56,10 +60,6 @@ def validate_stay(check_in: date, check_out: date) -> int:
     return nights
 
 
-def get_booking_client_id() -> str:
-    return DEVELOPMENT_CLIENT_ID
-
-
 def reservation_for_client(reservation_id: int, client_id: str) -> Select[tuple[Reservation]]:
     return (
         select(Reservation)
@@ -68,37 +68,12 @@ def reservation_for_client(reservation_id: int, client_id: str) -> Select[tuple[
     )
 
 
-def lock_inventory(
-    db: Session, room_type_id: int, check_in: date, check_out: date
-) -> Sequence[DailyInventory]:
-    return db.scalars(
-        select(DailyInventory)
-        .where(
-            DailyInventory.room_type_id == room_type_id,
-            DailyInventory.stay_date >= check_in,
-            DailyInventory.stay_date < check_out,
-        )
-        .order_by(DailyInventory.stay_date)
-        .with_for_update()
-        .execution_options(populate_existing=True)
-    ).all()
-
-
 def hotel_today() -> date:
     try:
         timezone = ZoneInfo(getenv("HOTEL_TIMEZONE", "UTC"))
     except (ValueError, ZoneInfoNotFoundError):
         raise HTTPException(status_code=500, detail="Hotel timezone is invalid") from None
     return datetime.now(timezone).date()
-
-
-def booking_result(request: BookingRequest, reservation_id: int | None) -> BookingResult:
-    return BookingResult(
-        id=request.id,
-        status=request.status,
-        reservation_id=reservation_id,
-        rejection_reason=request.rejection_reason,
-    )
 
 
 def existing_booking_result(
@@ -124,7 +99,7 @@ def existing_booking_result(
 )
 def get_booking_request(
     request_id: Annotated[int, Path(gt=0, le=MAX_POSTGRES_INTEGER)],
-    client_id: Annotated[str, Depends(get_booking_client_id)],
+    client_id: Annotated[str, Depends(get_authenticated_partner_id)],
     db: Session = Depends(get_db),
 ) -> BookingResult:
     result = db.execute(
@@ -145,7 +120,7 @@ def get_booking_request(
 )
 def get_reservation(
     reservation_id: Annotated[int, Path(gt=0, le=MAX_POSTGRES_INTEGER)],
-    client_id: Annotated[str, Depends(get_booking_client_id)],
+    client_id: Annotated[str, Depends(get_authenticated_partner_id)],
     db: Session = Depends(get_db),
 ) -> ReservationDetails:
     reservation = db.scalar(reservation_for_client(reservation_id, client_id))
@@ -164,7 +139,7 @@ def get_reservation(
 )
 def cancel_reservation(
     reservation_id: Annotated[int, Path(gt=0, le=MAX_POSTGRES_INTEGER)],
-    client_id: Annotated[str, Depends(get_booking_client_id)],
+    client_id: Annotated[str, Depends(get_authenticated_partner_id)],
     db: Session = Depends(get_db),
 ) -> ReservationDetails:
     with db.begin():
@@ -197,26 +172,35 @@ def cancel_reservation(
 
 @router.post(
     "/booking-requests",
-    status_code=status.HTTP_201_CREATED,
-    responses={200: {"model": BookingResult, "description": "Existing booking request"}},
+    status_code=status.HTTP_202_ACCEPTED,
+    description=(
+        "Records a pending booking request and its outbox event. "
+        "Accepted requests remain pending until a booking worker processes them."
+    ),
+    responses={
+        200: {"model": BookingSubmission, "description": "Existing booking request and current status"},
+        404: {"description": "Active room type not found"},
+        409: {"description": "Idempotency key already used with different booking details"},
+    },
 )
 def create_booking_request(
     booking: BookingInput,
     idempotency_key: Annotated[
         str, Header(alias="Idempotency-Key", min_length=1, max_length=255, pattern=r"\S")
     ],
+    http_request: Request,
     response: Response,
-    client_id: Annotated[str, Depends(get_booking_client_id)],
+    client_id: Annotated[str, Depends(get_authenticated_partner_id)],
     db: Session = Depends(get_db),
-) -> BookingResult:
-    nights = validate_stay(booking.check_in, booking.check_out)
+) -> BookingSubmission:
+    validate_stay(booking.check_in, booking.check_out)
     details = booking.model_dump()
     # Hash the validated fields in model order to match fingerprints already stored.
     fingerprint = sha256(booking.model_dump_json().encode("utf-8")).hexdigest()
 
     try:
         with db.begin():
-            request = db.scalar(
+            booking_request = db.scalar(
                 insert(BookingRequest)
                 .values(
                     **details,
@@ -227,40 +211,29 @@ def create_booking_request(
                 .on_conflict_do_nothing(constraint="uq_booking_requests_client_key")
                 .returning(BookingRequest)
             )
-            if request is None:
+            if booking_request is None:
                 # Read Committed gives this new statement a snapshot of the winner's result.
                 result = existing_booking_result(db, client_id, idempotency_key, fingerprint)
                 response.status_code = status.HTTP_200_OK
-                return result
-
-            active_room_id = db.scalar(
-                select(RoomType.id)
-                .where(RoomType.id == booking.room_type_id, RoomType.active.is_(True))
-                .with_for_update(read=True)
-            )
-            if active_room_id is None:
-                raise HTTPException(status_code=404, detail="Active room type not found")
-
-            inventory = lock_inventory(db, booking.room_type_id, booking.check_in, booking.check_out)
-
-            reservation = None
-            if len(inventory) != nights:
-                request.rejection_reason = "MISSING_INVENTORY"
-            elif any(row.capacity - row.reserved < booking.quantity for row in inventory):
-                request.rejection_reason = "INSUFFICIENT_INVENTORY"
             else:
-                for row in inventory:
-                    row.reserved += booking.quantity
-                reservation = Reservation(booking_request_id=request.id, **details)
-                db.add(reservation)
-
-            request.status = "CONFIRMED" if reservation is not None else "REJECTED"
-            db.flush()
-            result = booking_result(request, reservation.id if reservation is not None else None)
+                require_active_room_type(db, booking_request.room_type_id)
+                db.add(
+                    OutboxEvent(
+                        event_type="booking.requested",
+                        booking_request_id=booking_request.id,
+                        payload={"booking_request_id": booking_request.id},
+                    )
+                )
+                result = booking_result(booking_request, reservation_id=None)
+    except ActiveRoomTypeNotFound:
+        raise HTTPException(status_code=404, detail="Active room type not found") from None
     except IntegrityError as error:
         diagnostics = getattr(error.orig, "diag", None)
         if getattr(diagnostics, "constraint_name", None) == "fk_booking_requests_room_type":
             raise HTTPException(status_code=404, detail="Active room type not found") from None
         raise
 
-    return result
+    return BookingSubmission(
+        **result.model_dump(),
+        status_url=http_request.url_for("get_booking_request", request_id=result.id).path,
+    )
