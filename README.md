@@ -1,213 +1,252 @@
 # Hotel Booking API
 
-A starting point for a hotel booking API built with FastAPI and PostgreSQL.
+This FastAPI service lets hotel partners check room availability, submit bookings, look up booking outcomes, and cancel reservations before check-in. PostgreSQL stores nightly inventory and booking state. An outbox publisher sends booking requests to a standard SQS queue, and a separate worker confirms or rejects them.
 
-## Setup (Windows PowerShell)
+This is a development project. It uses a single hotel's inventory and long-lived bearer credentials scoped to each partner. Payments, pricing, guest profiles, a customer UI, webhook delivery, credential expiry, and rate limiting are outside the current scope. Availability is a snapshot and can change before the worker processes a request.
 
-Install Python and Docker Desktop, then start Docker Desktop. From the project directory:
+## Architecture
 
-```powershell
-py -m venv .venv
+~~~mermaid
+flowchart LR
+    partner[Partner client] -->|HTTP requests| api[FastAPI]
+    api -->|Reads and transactional writes| db[(PostgreSQL)]
+    publisher[Outbox publisher] -->|Reads booking.requested events| db
+    publisher -->|Sends booking.requested| queue[Standard SQS or local ElasticMQ]
+    worker[Booking worker] -->|Receives and acknowledges| queue
+    worker -->|Commits outcome, inventory and outbox event| db
+~~~
+
+The API, publisher, and worker run as separate Python processes. The project's Compose file runs PostgreSQL only. Outcome events stay in PostgreSQL and the publisher forwards only `booking.requested`.
+
+## Windows PowerShell setup
+
+The commands below use Python 3.13, the version used for verification. You also need PowerShell, Docker Desktop with Docker Compose v2, and free loopback ports 5433 for PostgreSQL, 8000 for the API, and 9324 for ElasticMQ. Start Docker Desktop and run commands from the repository root.
+
+### 1. Prepare Python and local configuration
+
+~~~powershell
+py -3.13 -m venv .venv
 .\.venv\Scripts\Activate.ps1
 python -m pip install -r requirements.txt
-Copy-Item .env.example .env
-```
+if (-not (Test-Path .env)) { Copy-Item .env.example .env }
+~~~
 
-Edit `.env` and replace `change_me` in both `POSTGRES_PASSWORD` and `DATABASE_URL` with the same local development password. URL-encode any special characters in the password within `DATABASE_URL`. Do not commit `.env` or use these example credentials in production.
+If the Python launcher is unavailable, use `python -m venv .venv` with Python 3.13 on your path. If PowerShell blocks activation, use `.\.venv\Scripts\python.exe` in place of `python`. Activate the environment separately in each terminal that runs Python.
 
-If PowerShell blocks activation, invoke `.\.venv\Scripts\python.exe` directly in place of `python`.
+In `.env`, replace `change_me` in `POSTGRES_PASSWORD` and `DATABASE_URL` with your chosen local password. URL-encode the password in `DATABASE_URL` if it contains reserved URL characters. Keep `.env` and generated bearer credentials out of source control and terminal transcripts.
 
-## Run
+- `POSTGRES_USER`, `POSTGRES_PASSWORD`, and `POSTGRES_DB` initialize the Compose database. The example uses user and database `hotel`. Changing these values later leaves an existing database and its credentials as they were.
+- `DATABASE_URL` connects the host processes to PostgreSQL. Example with a placeholder password — `postgresql+psycopg://hotel:change_me@127.0.0.1:5433/hotel`. PowerShell environment variables take precedence over `.env` values.
+- `HOTEL_TIMEZONE` defaults to `UTC`. It sets the cancellation cutoff using the hotel's local calendar date. Use an IANA name such as `Asia/Kolkata`.
+- `SQS_QUEUE_URL` is the queue URL shared by the publisher and worker. `AWS_REGION` or `AWS_DEFAULT_REGION` selects its region. For ElasticMQ, use `AWS_ENDPOINT_URL_SQS=http://127.0.0.1:9324` and dummy values `local` for `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`.
+- `BOOKING_WORKER_CONCURRENCY` defaults to `2` polling threads. `BOOKING_WORKER_VISIBILITY_TIMEOUT` defaults to `60` seconds. Set visibility longer than booking processing, including waits for database locks.
+- `TEST_DATABASE_URL` points pytest at a separate migrated PostgreSQL database.
 
-```powershell
-docker compose up -d
+### 2. Start PostgreSQL, migrate, and seed
+
+Run these commands in a setup terminal. Keep it open for the demo so the date and credential variables remain available.
+
+~~~powershell
+docker compose up -d --wait db
 python -m alembic upgrade head
+python -m alembic current
+
+$firstNight = (Get-Date).Date.AddDays(7)
+$seedStart = $firstNight.ToString("yyyy-MM-dd")
+$seedEnd = $firstNight.AddDays(7).ToString("yyyy-MM-dd")
 python -m app.seed
-python -m uvicorn app.main:app --reload
-```
+python -m app.seed_inventory --start $seedStart --end $seedEnd --capacity 5
 
-The API runs on the host, so its database URL uses `127.0.0.1:5433`. If you later run the API in a container on the same Compose network, use `db:5432` instead: `localhost` inside a container refers to that container. Compose currently runs PostgreSQL only.
-
-Visit http://127.0.0.1:8000/health for the API health check, http://127.0.0.1:8000/health/database to check the database connection, and http://127.0.0.1:8000/docs for API documentation. The database check returns HTTP 503 with a generic message if it cannot connect.
-
-To check connectivity from PowerShell with the API running:
-
-```powershell
-Invoke-RestMethod http://127.0.0.1:8000/health/database
-```
-
-To stop PostgreSQL, run `docker compose down`. Data remains in the named `postgres_data` volume. PostgreSQL initializes its user, password, and database only when the volume is first created; changing those variables later does not update an existing database.
-
-## Test
-
-```powershell
-python -m pytest
-```
-
-The database endpoint tests use a substitute session and do not require Docker. Use the connectivity check above to verify a real PostgreSQL connection.
-
-## Database migrations
-
-With PostgreSQL running and `DATABASE_URL` configured in `.env`, apply all migrations before starting the API:
-
-```powershell
-python -m alembic upgrade head
-```
-
-The initial revision is an empty baseline. Later revisions create `room_types`, `daily_inventory`, `booking_requests`, `reservations`, `partners`, and `outbox_events`. Alembic uses its `alembic_version` table to track the applied revision. To inspect the current revision, run `python -m alembic current`.
-
-For future changes, define models using `Base` from `app.database` and import their modules in `alembic/env.py` so Alembic can see their metadata. With the database upgraded to the current head, generate a migration:
-
-```powershell
-python -m alembic revision --autogenerate -m "describe change"
-```
-
-Review and edit the generated upgrade and downgrade operations before applying them with `python -m alembic upgrade head`. Autogeneration does not detect every schema change and is not a substitute for reviewing migrations.
-
-## Room types and development seed
-
-After applying migrations, run `python -m app.seed` to insert standard, deluxe, and suite room types. The command is repeatable: names that already exist are left unchanged, including their descriptions and active status. This seed is intended for development.
-
-`GET /room-types` returns only active room types, ordered by ID. Each item includes `id`, `name`, `description`, and `active`.
-
-## Daily inventory development seed
-
-After applying migrations and seeding room types, choose the first and last nights and a capacity for new rows:
-
-```powershell
-python -m app.seed_inventory --start 2026-12-15 --end 2026-12-21 --capacity 5
-```
-
-The range includes both dates. The command inserts one row for each existing room type and each night, with zero reserved rooms. Existing rows keep their capacity and reserved count, even when you rerun the command with a different capacity. Available rooms for a night are capacity minus reserved.
-
-## Availability
-
-Send `GET /availability` with `room_type_id`, `check_in`, and `check_out`. Use `YYYY-MM-DD` for dates.
-
-```text
-GET /availability?room_type_id=1&check_in=2026-12-15&check_out=2026-12-18
-```
-
-The endpoint includes the check-in night and excludes the check-out date. It returns the smallest nightly count (capacity minus reserved). Nightly counts of 3, 1, and 4 produce `{"available": 1}`. A count of zero means at least one night is sold out.
-
-A stay must be between 1 and 30 nights. Invalid dates and stay lengths return HTTP 422. An unknown room type or missing inventory for any requested night returns HTTP 404 with an explanation.
-
-Availability is a snapshot. Checking it does not reserve rooms, and the count can change before a reservation is made.
-
-## Booking requests and reservations
-
-A booking request records a booking attempt and its outcome, including pending, rejected, and review cases that may never create a reservation. The idempotency key is unique per client, and the request fingerprint lets the booking handler compare the details of a retry with the original. A reservation records a booking that was created. Each request can have at most one reservation, and cancelling it preserves the original request and its outcome.
-
-Both tables reference a room type and require a positive quantity and a check-out date after check-in. Booking requests start as `PENDING` and may become `CONFIRMED`, `REJECTED`, or `NEEDS_REVIEW`. Reservations start as `CONFIRMED` and may become `CANCELLED`.
-
-### Partner authentication
-
-Booking and reservation endpoints require an `Authorization: Bearer <credential>` header. Health, room types, and availability are public. Missing or invalid credentials return HTTP 401. A valid credential identifies the partner, and the API uses that identity for booking ownership and idempotency. Booking details supplied in the body cannot select the owner. A valid partner looking up or cancelling a different partner's booking receives HTTP 404.
-
-After applying migrations, provision a development partner from PowerShell. Capture the generated credential so it stays off the screen and out of command history.
-
-```powershell
 $partnerCredential = python -m app.provision_partner demo-partner
+if ($LASTEXITCODE -ne 0) { throw "Partner credential could not be provisioned." }
 $partnerHeaders = @{ Authorization = "Bearer $partnerCredential" }
-```
+~~~
 
-Pass `$partnerHeaders` to your HTTP client and include a separate `Idempotency-Key` for each new booking. Provision a second partner with a different ID to try the cross-partner check. If you have bookings created before this migration, provision `development-client` to access them. The migration preserves existing owners and leaves them without credentials until explicitly provisioned.
+The seed commands insert missing room types and nightly inventory. The night range is inclusive and existing rows retain their capacity and reservations. A freshly seeded database has five rooms per night for each of the standard, deluxe, and suite room types.
 
-Rotate a credential using the same partner ID. The old credential stops working for new requests as soon as the change commits. The partner keeps its bookings and idempotency keys.
+Provisioning prints a new credential once and stores only its hash. For an existing `demo-partner`, use the credential you kept or rerun the provision command with `--rotate` to replace it. Rotation invalidates the old credential for new requests. If you are opening bookings created before partner authentication, provision the existing `development-client` partner. Use HTTPS outside loopback.
 
-```powershell
-$replacementCredential = python -m app.provision_partner demo-partner --rotate
-if ($LASTEXITCODE -eq 0) {
-    $partnerCredential = $replacementCredential
-    $partnerHeaders = @{ Authorization = "Bearer $partnerCredential" }
-}
-Remove-Variable replacementCredential
-```
+### 3. Start the API
 
-The command generates a 256-bit random credential and returns it once. PostgreSQL stores only its SHA-256 digest. Keep credentials out of source control, shell transcripts, and HTTP header logs. Use HTTPS outside loopback. This demo uses one long-lived bearer credential per partner, with no automatic expiry, rate limiting, or per-operation permissions. Anyone holding the credential can act as that partner. Requests authenticated before rotation may finish.
+Open a separate terminal in the project root, activate the virtual environment, then run the API in the foreground.
 
-### Submit a booking request
+~~~powershell
+python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
+~~~
 
-Send `POST /booking-requests` with the partner's bearer credential, an `Idempotency-Key` header (1–255 characters, including at least one non-whitespace character) and a JSON body:
+In the setup terminal, check that the API can query PostgreSQL. The response is `{"status":"ok"}`. Interactive API documentation is available at [localhost:8000/docs](http://127.0.0.1:8000/docs).
 
-```json
-{"room_type_id": 1, "check_in": "2026-12-15", "check_out": "2026-12-18", "quantity": 2}
-```
+~~~powershell
+$api = "http://127.0.0.1:8000"
+Invoke-RestMethod "$api/health/database"
+~~~
 
-The stay includes check-in and excludes check-out. It must span 1–30 nights, and quantity must be a positive integer. An unknown or inactive room type returns HTTP 404. Invalid input returns HTTP 422. Keys are scoped to the client. A matching retry returns HTTP 200, and reusing the same key with different booking details returns HTTP 409.
+### 4. Start the local queue, publisher, and worker
 
-HTTP 202 means the server committed a `PENDING` booking request and its `booking.requested` outbox event in one transaction. The event payload contains the booking request ID.
+Start an in-memory [ElasticMQ](https://hub.docker.com/r/softwaremill/elasticmq-native/tags) container. Keep it running throughout the demo.
 
-```json
-{"id": 42, "status": "PENDING", "reservation_id": null, "rejection_reason": null, "status_url": "/booking-requests/42"}
-```
+~~~powershell
+docker run -d --rm --name hotel-booking-sqs -p 127.0.0.1:9324:9324 softwaremill/elasticmq-native:1.6.15
+~~~
 
-Accepted requests start as `PENDING`. The worker records the outcome, and an operator can flag an exhausted technical failure for review. Use `status_url` to look up the request. Intake leaves inventory and reservations untouched.
+In the setup terminal, create the queue once ElasticMQ has started. The credential values below are placeholders for the local emulator.
 
-If the response is lost, resubmit the same details and key. A matching replay returns HTTP 200 with the same request ID, status URL, and current result. This includes the reservation ID if the booking is already confirmed. Concurrent submissions with the same key wait for the first transaction to finish. They share its request and outbox event if it commits. If intake rolls back, neither record is saved, the API does not return HTTP 202, and a retry can claim the key.
-
-### Run the outbox publisher
-
-After applying migrations, start the publisher in a separate process from the API. Set `SQS_QUEUE_URL` to a standard SQS queue URL. Boto3 uses its standard credential chain, such as an IAM role, a shared profile selected by `AWS_PROFILE`, or AWS credential environment variables. Use a principal with `sqs:SendMessage` permission on the queue. Set `AWS_REGION` or `AWS_DEFAULT_REGION` to the queue's region, or configure the region in the selected AWS profile.
-
-```powershell
-$env:SQS_QUEUE_URL = "<standard SQS queue URL>"
-python -m app.outbox_publisher
-```
-
-The publisher locks one eligible event at a time with `FOR UPDATE SKIP LOCKED`. It sends a JSON message and records the attempt in PostgreSQL. On success it sets `published_at`. On a queue error it stores the error code and leaves the event eligible for retry after a 10-second delay.
-
-```json
-{"event_id": 17, "event_type": "booking.requested", "payload": {"booking_request_id": 42}}
-```
-
-If SQS accepts a message and the publisher crashes before PostgreSQL commits `published_at`, the event remains unpublished in PostgreSQL. A later attempt may send the same message again with the same `event_id`. Standard SQS can also deliver a message more than once. The worker handles duplicates through the booking service, which locks the request by ID and returns the stored result for an already processed request.
-
-For local testing, use the Botocore `Stubber` tests with a migrated PostgreSQL test database as described below. The stub intercepts SQS calls locally, so the tests need no AWS credentials, queue, or paid resources.
-
-```powershell
-python -m pytest -q tests/test_outbox_publisher.py
-```
-
-### Run the booking worker
-
-After applying migrations, run the API, publisher, and worker as separate processes. The publisher and worker share `SQS_QUEUE_URL` and the AWS region configuration. The worker's AWS principal needs `sqs:ReceiveMessage` and `sqs:DeleteMessage` on the queue.
-
-```powershell
-$env:BOOKING_WORKER_CONCURRENCY = "2"
-$env:BOOKING_WORKER_VISIBILITY_TIMEOUT = "60"
-python -m app.booking_worker
-```
-
-The demo defaults to two concurrent polling threads per process, a 60-second visibility timeout, and a five-second long poll. Set visibility longer than the expected processing time, including time spent waiting for database locks. Ctrl+C or SIGTERM stops polling and lets in-progress transactions and acknowledgements finish. Messages received during shutdown that have yet to start processing become available when their visibility timeout expires.
-
-The worker commits the booking result before deleting the SQS message. Confirmation and business rejection both count as processed results. A request can be rejected for missing inventory, insufficient capacity, or a room type deactivated after intake. A database or SQS acknowledgement failure leaves the message unacknowledged for redelivery. If the worker crashes after committing and before deleting, a repeat delivery returns the stored result and leaves inventory as it was.
-
-#### Local SQS-compatible queue
-
-With Docker running, start [ElasticMQ](https://github.com/softwaremill/elasticmq) on loopback in a separate terminal.
-
-```powershell
-docker run --rm -p 127.0.0.1:9324:9324 softwaremill/elasticmq-native:latest
-```
-
-In PowerShell, activate the project environment as shown in Setup, then create the local standard queue. Use these same endpoint, credentials, region, and queue URL settings in the publisher and worker terminals.
-
-```powershell
-$env:AWS_ENDPOINT_URL_SQS = "http://localhost:9324"
+~~~powershell
+$env:AWS_ENDPOINT_URL_SQS = "http://127.0.0.1:9324"
 $env:AWS_REGION = "us-east-1"
 $env:AWS_ACCESS_KEY_ID = "local"
 $env:AWS_SECRET_ACCESS_KEY = "local"
-$env:SQS_QUEUE_URL = python -c "import boto3; print(boto3.client('sqs', region_name='us-east-1').create_queue(QueueName='booking-requests')['QueueUrl'])"
+$queueUrl = python -c "import boto3; print(boto3.client('sqs', region_name='us-east-1').create_queue(QueueName='booking-requests')['QueueUrl'])"
+if ($LASTEXITCODE -ne 0) { throw "Local queue creation failed." }
+$queueUrl
+~~~
+
+Add the following lines to `.env` or update entries already present. Replace the example `SQS_QUEUE_URL` with the URL printed above. Use fresh PowerShell terminals for the publisher and worker so they read the intended local settings.
+
+~~~dotenv
+AWS_ENDPOINT_URL_SQS=http://127.0.0.1:9324
+AWS_REGION=us-east-1
+AWS_ACCESS_KEY_ID=local
+AWS_SECRET_ACCESS_KEY=local
+SQS_QUEUE_URL=http://127.0.0.1:9324/000000000000/booking-requests
+~~~
+
+Open two separate terminals in the repository, activate the virtual environment in each, and run one process per terminal.
+
+~~~powershell
+# Publisher terminal
+python -m app.outbox_publisher
+~~~
+
+~~~powershell
+# Worker terminal
+python -m app.booking_worker
+~~~
+
+For an existing AWS standard queue, use its URL, configure Boto3 credentials through a profile or role, and omit the ElasticMQ endpoint and dummy credentials. The publisher requires `sqs:SendMessage`, and the worker requires `sqs:ReceiveMessage` and `sqs:DeleteMessage`.
+
+## Demo a worker outage and recovery
+
+Use fresh seed inventory with at least one available room for both nights. In the worker terminal, press **Ctrl+C** and wait for the worker to exit. Keep the API, publisher, database, and queue running. Run the following commands in the setup terminal from steps 2–4.
+
+~~~powershell
+$room = (Invoke-RestMethod "$api/room-types") | Where-Object name -eq "standard"
+$checkIn = $firstNight.ToString("yyyy-MM-dd")
+$checkOut = $firstNight.AddDays(2).ToString("yyyy-MM-dd")
+$availabilityQuery = "room_type_id=$($room.id)&check_in=$checkIn&check_out=$checkOut"
+Invoke-RestMethod "$api/availability?$availabilityQuery"
+
+$headers = $partnerHeaders.Clone()
+$headers["Idempotency-Key"] = [guid]::NewGuid().ToString()
+$body = @{
+    room_type_id = $room.id
+    check_in = $checkIn
+    check_out = $checkOut
+    quantity = 1
+} | ConvertTo-Json
+
+$submission = Invoke-WebRequest "$api/booking-requests" -UseBasicParsing -Method Post -Headers $headers -ContentType "application/json" -Body $body
+$submission.StatusCode
+$accepted = $submission.Content | ConvertFrom-Json
+$accepted
+~~~
+
+With freshly seeded inventory, availability returns `{"available":5}`. Intake returns HTTP 202 with a generated booking ID. Example response:
+
+~~~json
+{"id":42,"status":"PENDING","reservation_id":null,"rejection_reason":null,"status_url":"/booking-requests/42"}
+~~~
+
+Check the request while the worker is down. Run `inspect` again if the publisher has yet to pick it up. The booking stays `PENDING` and the `booking.requested` event acquires a `published_at` timestamp once sent.
+
+~~~powershell
+Invoke-RestMethod "$api$($accepted.status_url)" -Headers $partnerHeaders
+python -m app.booking_recovery inspect $accepted.id
+~~~
+
+Restart `python -m app.booking_worker` in the worker terminal. In the setup terminal, poll the **same** booking for up to 90 seconds. If the worker was killed during a receive, the queue can withhold that message until its visibility timeout expires.
+
+~~~powershell
+for ($attempt = 0; $attempt -lt 90; $attempt++) {
+    $result = Invoke-RestMethod "$api$($accepted.status_url)" -Headers $partnerHeaders
+    if ($result.status -ne "PENDING") { break }
+    Start-Sleep -Seconds 1
+}
+$result
+if ($result.status -ne "CONFIRMED") { throw "Expected CONFIRMED. Check inventory and publisher/worker logs." }
+Invoke-RestMethod "$api/reservations/$($result.reservation_id)" -Headers $partnerHeaders
+~~~
+
+Example status after the worker processes the queued message:
+
+~~~json
+{"id":42,"status":"CONFIRMED","reservation_id":17,"rejection_reason":null}
+~~~
+
+Example reservation returned by the lookup:
+
+~~~json
+{"id":17,"booking_request_id":42,"room_type_id":1,"check_in":"2026-12-12","check_out":"2026-12-14","quantity":1,"status":"CONFIRMED","created_at":"2026-12-05T10:30:00Z"}
+~~~
+
+Resend the original body and key to see HTTP 200 with the same booking and reservation. To release inventory, cancel the reservation before check-in. The second cancellation also returns `CANCELLED` and inventory is released once.
+
+~~~powershell
+$retry = Invoke-WebRequest "$api/booking-requests" -UseBasicParsing -Method Post -Headers $headers -ContentType "application/json" -Body $body
+$retry.StatusCode
+$retry.Content
+$cancelUrl = "$api/reservations/$($result.reservation_id)/cancel"
+(Invoke-RestMethod $cancelUrl -Method Post -Headers $partnerHeaders).status
+(Invoke-RestMethod $cancelUrl -Method Post -Headers $partnerHeaders).status
+~~~
+
+## API behavior
+
+- `GET /room-types` lists active room types. `GET /availability` returns the smallest unreserved capacity across the stay. Both are public. Check-in is inclusive and check-out is exclusive. Stays must be 1–30 nights. Unknown room types or missing nightly inventory return HTTP 404, and invalid inputs return HTTP 422.
+- `POST /booking-requests` takes `room_type_id`, `check_in`, `check_out`, and a positive integer `quantity`. It requires a nonblank `Idempotency-Key` of up to 255 characters. A new request returns HTTP 202, an identical retry returns HTTP 200, and a reused key with different details returns HTTP 409.
+- `GET /booking-requests/{request_id}` returns `PENDING`, `CONFIRMED`, `REJECTED`, or `NEEDS_REVIEW`. A rejected request has a reason such as `INSUFFICIENT_INVENTORY` and a null reservation ID. `GET /reservations/{reservation_id}` returns dates, quantity, status, and creation time for a confirmed or cancelled reservation.
+- `POST /reservations/{reservation_id}/cancel` takes no body. The first cancellation must occur before midnight at the start of check-in day in `HOTEL_TIMEZONE`. A first cancellation after the cutoff or a cancellation with inconsistent inventory returns HTTP 409. Repeating a successful cancellation returns HTTP 200, even after the cutoff. The original booking request remains `CONFIRMED`.
+- Booking and reservation routes require a partner bearer credential. Missing or invalid credentials return HTTP 401. A valid partner receives HTTP 404 for unknown records and records owned by another partner.
+
+## Transactions, idempotency, and the outbox
+
+1. **Intake.** The API inserts a `PENDING` request and its `booking.requested` event together. The database enforces uniqueness on the partner and idempotency key. An identical retry uses the existing request and its current status. If intake fails before commit, the request and event roll back together.
+2. **Publication.** The publisher locks an unpublished request event with `FOR UPDATE SKIP LOCKED`, sends it, and records publication in PostgreSQL. A failed send becomes eligible again after ten seconds. A successful send followed by a failed database commit can cause a duplicate message. Repeated sends use the same stored outbox ID.
+3. **Processing.** The worker locks the booking request and then the nightly inventory rows in date order. A confirmation updates inventory, creates the reservation, and saves `booking.confirmed` in the same transaction. A rejection saves the reason and `booking.rejected` together. The worker acknowledges SQS after commit. A duplicate delivery returns the existing request outcome, so it can be acknowledged without reserving more rooms or adding an event.
+4. **Cancellation.** The API locks the reservation and affected inventory rows. It releases inventory, marks the reservation `CANCELLED`, and saves `booking.cancelled` in one transaction. A unique index permits one event per outcome type and request. Each outcome has a stored event ID, type, and timestamp. Its payload carries the booking request and partner IDs, and the reservation ID when one exists.
+
+## Logs and operational checks
+
+The API and booking worker emit one JSON object per application log entry. The API generates an `X-Request-ID` for each HTTP call and returns it in the response. A new booking carries that ID in its queued event, so the original intake and worker deliveries share the same `request_id`. The API logs the route template and response status. A matching API retry sets `replayed`. The worker logs the `booking_request_id`, the consumed outbox `event_id`, and SQS's approximate `receive_count`. Older queue messages can be traced by booking and event IDs. Logs omit credentials, idempotency keys, receipt handles, and raw exception messages.
+
+Example logs for a successful booking, from intake through confirmation:
+
+```jsonl
+{"timestamp":"2026-12-05T10:00:00.241+00:00","level":"INFO","logger":"hotel_booking.api","event":"api.request.completed","request_id":"b6f1dc2ab05747c6b5e991a3f6125123","method":"POST","booking_request_id":42,"booking_status":"PENDING","event_id":17,"route":"/booking-requests","status_code":202}
+{"timestamp":"2026-12-05T10:00:01.174+00:00","level":"INFO","logger":"hotel_booking.worker","event":"booking.processing.completed","sqs_message_id":"message-1","receive_count":1,"request_id":"b6f1dc2ab05747c6b5e991a3f6125123","booking_request_id":42,"event_id":17,"booking_status":"CONFIRMED","reservation_id":38}
 ```
 
-Use the same migrated PostgreSQL database for the API, publisher, and worker. After submitting a booking, follow `status_url` to see the result. The worker tests also run with PostgreSQL and a stubbed SQS client, without Docker for the queue or an AWS account.
+Example logs for a temporary database failure and the next SQS delivery:
 
-```powershell
-python -m pytest -q tests/test_booking_worker.py
+```jsonl
+{"timestamp":"2026-12-05T10:05:00.090+00:00","level":"WARNING","logger":"hotel_booking.worker","event":"booking.processing.failed","sqs_message_id":"message-2","receive_count":1,"request_id":"c513c6e476a948928a043301cd85711a","booking_request_id":43,"event_id":19,"error_type":"OperationalError"}
+{"timestamp":"2026-12-05T10:06:00.108+00:00","level":"INFO","logger":"hotel_booking.worker","event":"booking.processing.retry","sqs_message_id":"message-2","receive_count":2,"request_id":"c513c6e476a948928a043301cd85711a","booking_request_id":43,"event_id":19}
 ```
 
-### Recover failed booking requests
+Use `GET /health` for API liveness and `GET /health/database` for database readiness. Readiness runs `SELECT 1` and returns HTTP 503 when the API cannot query PostgreSQL. It checks connectivity independently of queue processing.
+
+Run this read-only query against the database shared by the API and worker to check the pending backlog:
+
+```sql
+SELECT count(*) AS pending_requests,
+       now() - min(created_at) AS oldest_pending_age
+FROM booking_requests
+WHERE status = 'PENDING';
+```
+
+An empty backlog returns zero requests and a null oldest age. A rising count and increasing oldest age suggest that intake is outpacing completed processing. Check the publisher and worker logs to locate the delay.
+
+## Recover requests from a dead-letter queue
 
 Create a standard dead-letter queue named `booking-requests-dlq` in the same AWS account and Region as the source queue. In the source queue's SQS configuration, select the dead-letter queue and set **Maximum receives to 5** (`maxReceiveCount`). For the demo, use four days of retention on the source and 14 days on the DLQ. Standard SQS retention counts from the original enqueue time. Watch the DLQ's `ApproximateNumberOfMessagesVisible` metric to detect messages that need attention. [AWS dead-letter queue setup](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/sqs-dead-letter-queues.html)
 
@@ -231,63 +270,50 @@ A room with insufficient capacity is a business rejection. The worker commits `R
 
 An unpublished outbox event has yet to reach SQS, so the source queue's retry limit does not apply to it. Use `inspect` to check `published_at`, `attempt_count`, and `last_error`. The publisher keeps retrying the event while the operator resolves the publication problem.
 
-### Look up a booking request or reservation
+## Run the tests
 
-Follow `status_url` with an authenticated GET. The lookup returns HTTP 200 with `id`, `status`, `reservation_id`, and `rejection_reason`. A previously confirmed booking returns a reservation ID.
+Use a dedicated PostgreSQL test database. The suite creates data, opens concurrent transactions, and creates and drops an isolated schema in that database. The test database role needs schema creation privileges. With the Compose database running and the example role `hotel`, create `hotel_test` once. Substitute your configured role if you changed it.
 
-```json
-{"id": 42, "status": "CONFIRMED", "reservation_id": 17, "rejection_reason": null}
-```
-
-A rejected request has `status: "REJECTED"`, a null `reservation_id`, and a `rejection_reason` such as `"INSUFFICIENT_INVENTORY"`. The request status can also be `PENDING` or `NEEDS_REVIEW`.
-
-`GET /reservations/{reservation_id}` returns HTTP 200 with the reservation and its originating `booking_request_id`. Use the `reservation_id` from the booking request response.
-
-```json
-{
-  "id": 17,
-  "booking_request_id": 42,
-  "room_type_id": 1,
-  "check_in": "2026-12-15",
-  "check_out": "2026-12-18",
-  "quantity": 2,
-  "status": "CONFIRMED",
-  "created_at": "2026-12-05T10:30:00Z"
-}
-```
-
-A reservation's status is `CONFIRMED` or `CANCELLED`, and its creation timestamp includes a timezone. Both lookups limit results to bookings owned by the authenticated partner. Unknown IDs and records owned by a different client return HTTP 404 with `{"detail":"Booking request not found"}` or `{"detail":"Reservation not found"}`. Invalid path IDs, such as zero or non-numeric values, return HTTP 422.
-
-### Cancel a reservation
-
-Send `POST /reservations/{reservation_id}/cancel` with no body. Use the partner's bearer credential. The cancellation uses the same ownership check as the reservation lookup. HTTP 200 returns the reservation in the same shape as the GET endpoint, with `status: "CANCELLED"`. Repeating the cancellation returns that state even after check-in, without releasing inventory again. The original booking request retains its recorded booking outcome.
-
-A confirmed reservation can be cancelled only when the hotel's local calendar date is earlier than `check_in`. The server determines today from its current clock in the IANA timezone configured by `HOTEL_TIMEZONE` in `.env` (for example, `Asia/Kolkata`). The default is `UTC`. The cutoff is midnight at the start of check-in day in that timezone, regardless of the caller's timezone.
-
-The transaction locks the reservation before reading its status, then locks the inventory rows in ascending stay-date order, just as booking does. It releases the reservation's quantity for every night and records `CANCELLED` together. Unknown reservations and reservations owned by a different client return HTTP 404. A first cancellation on or after check-in, or inventory that cannot be released consistently, returns HTTP 409 with an explanation.
-
-## PostgreSQL tests
-
-The room type, daily inventory, availability, and booking constraint tests use transactions that are rolled back after each test. The concurrency tests use separate committed transactions and clean up their test rooms afterward. The booking migration test creates and drops an isolated schema, so the test database user needs permission to create schemas. Create a **separate test database** and point `TEST_DATABASE_URL` to it; do not use a production database. Apply migrations to that database before running pytest. For example, if your configured PostgreSQL user is `hotel`, create an empty `hotel_test` database and run:
-
-```powershell
+~~~powershell
 docker compose exec db createdb -U hotel hotel_test
-$env:TEST_DATABASE_URL = "postgresql+psycopg://hotel:YOUR_PASSWORD@127.0.0.1:5433/hotel_test"
+$env:TEST_DATABASE_URL = "postgresql+psycopg://hotel:YOUR_URL_ENCODED_PASSWORD@127.0.0.1:5433/hotel_test"
 $previousDatabaseUrl = $env:DATABASE_URL
-$env:DATABASE_URL = $env:TEST_DATABASE_URL
-python -m alembic upgrade head
-$env:DATABASE_URL = $previousDatabaseUrl
-python -m pytest
-```
+try {
+    $env:DATABASE_URL = $env:TEST_DATABASE_URL
+    python -m alembic upgrade head
+    if ($LASTEXITCODE -ne 0) { throw "Test database migration failed." }
+} finally {
+    $env:DATABASE_URL = $previousDatabaseUrl
+}
+python -m pytest -q
+~~~
 
-URL-encode special characters in the password. If `TEST_DATABASE_URL` is not set, the PostgreSQL tests are skipped. The health endpoint tests do not need a database.
+Without `TEST_DATABASE_URL`, pytest skips PostgreSQL tests. Queue tests stub SQS with Botocore, so the full suite requires neither a running queue nor AWS credentials. Tests create their own room and inventory rows.
 
-### Run the overbooking test
+Run the booking concurrency tests or just the 100-request overbooking test independently.
 
-After setting `TEST_DATABASE_URL` and migrating the dedicated PostgreSQL test database as shown above, run:
-
-```powershell
+~~~powershell
+python -m pytest -v tests/test_booking_operation.py -k "concurrent or simultaneous or competing"
 python -m pytest -v tests/test_booking_operation.py -k test_concurrent_booking_prevents_overbooking
-```
+~~~
 
-The test sends 100 concurrent requests with unique idempotency keys for the same two-night stay, with capacity for five rooms per night. It waits for all requests, checks for five confirmations and 95 inventory rejections, then verifies both nightly inventory rows and the five matching PostgreSQL reservations. The test creates and cleans up its own room and inventory, so no seed data or running API server is needed.
+The overbooking test contends for five rooms over the same two nights. It expects five confirmations, 95 inventory rejections, five reservations, and a reserved count of five for each night.
+
+## Stop local services
+
+Press **Ctrl+C** in the worker, publisher, and API terminals. Let the worker finish any in-flight transaction before stopping the queue or PostgreSQL. Incomplete deliveries become available again after their visibility timeout if the queue is still running.
+
+~~~powershell
+docker stop hotel-booking-sqs
+docker compose stop db
+~~~
+
+The demo queue is in memory, so stopping its `--rm` container removes the queue and queued messages. Keep it up for worker-restart demos. After restarting ElasticMQ, recreate the queue and submit a new booking for the demo. `docker compose stop db` keeps the stopped database container and the `postgres_data` volume. `docker compose down` also removes the Compose container and network, while keeping the named volume for the next start.
+
+**Intentional data reset only.** `docker compose down --volumes` deletes `postgres_data`, including bookings, inventory, and any test database in that volume. See [Docker Compose down](https://docs.docker.com/reference/cli/docker/compose/down/).
+
+## Verification
+
+- **Verified on Windows.** Fresh Python 3.13 virtual environment, PowerShell activation, dependency installation, migration upgrade and revision check, both seeds, partner provisioning, database readiness, API requests, a backlog query, and the full test suite (102 passed, including the 100-request overbooking test).
+- **Observed outage and recovery.** Temporary PostgreSQL 18 and the [standalone ElasticMQ 1.6.15 release](https://github.com/softwaremill/elasticmq/releases/tag/v1.6.15) hosted the real API, publisher, and worker. With the worker process stopped, booking 2 returned HTTP 202 and stayed `PENDING` after publication. A retry returned HTTP 200 for booking 2. After restart it became `CONFIRMED` with reservation 2. Repeated cancellation produced one cancellation event. The test stopped the worker process directly and shortened queue visibility to exercise redelivery quickly.
+- **Unverified here.** Docker Desktop and Compose startup, container stop and volume behavior, PostgreSQL 16 in Docker, the interactive Ctrl+C shutdown, and real AWS SQS/DLQ operations. The development database and its persistent volume were left untouched.

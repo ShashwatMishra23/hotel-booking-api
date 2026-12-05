@@ -1,3 +1,5 @@
+import json
+import logging
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
 from secrets import token_urlsafe
@@ -98,13 +100,17 @@ def reserved_counts(db_session, room_id):
     ).all()
 
 
-def test_intake_records_pending_request_and_outbox_for_processing(client, partner, db_session, room_type):
+def test_intake_records_pending_request_and_outbox_for_processing(client, partner, db_session, room_type, caplog):
+    caplog.set_level(logging.INFO, logger="hotel_booking.api")
     add_inventory(
         db_session, room_type.id, (CHECK_IN, 3, 1), (SECOND_NIGHT, 4, 0), (CHECK_OUT, 1, 1)
     )
     key = uuid4().hex
 
-    accepted = submit_booking(client, room_type.id, key=key)
+    response = post_booking(client, room_type.id, key=key)
+    assert response.status_code == 202
+    http_request_id = response.headers["X-Request-ID"]
+    accepted = response.json()
     request_id = accepted["id"]
     assert accepted == {
         "id": request_id,
@@ -122,7 +128,22 @@ def test_intake_records_pending_request_and_outbox_for_processing(client, partne
         select(OutboxEvent).where(OutboxEvent.booking_request_id == request_id)
     ).one()
     assert requested_event.event_type == "booking.requested"
-    assert requested_event.payload == {"booking_request_id": request_id}
+    assert requested_event.payload == {"booking_request_id": request_id, "request_id": http_request_id}
+    intake, = [
+        json.loads(record.getMessage())
+        for record in caplog.records
+        if record.name == "hotel_booking.api" and http_request_id in record.getMessage()
+    ]
+    assert intake["event"] == "api.request.completed"
+    assert intake["request_id"] == http_request_id
+    assert intake["booking_request_id"] == request_id
+    assert intake["event_id"] == requested_event.id
+    assert intake["booking_status"] == "PENDING"
+    assert intake["route"] == "/booking-requests"
+    assert intake["status_code"] == 202
+    assert partner[1]["Authorization"] not in caplog.text
+    assert partner[1]["Authorization"].split()[-1] not in caplog.text
+    assert key not in caplog.text
     assert requested_event.published_at is None
     assert requested_event.attempt_count == 0
     assert reserved_counts(db_session, room_type.id) == [1, 0, 1]
@@ -253,7 +274,8 @@ def test_rejected_booking_preserves_all_inventory(
     assert reserved_counts(db_session, room_type.id) == expected_counts
 
 
-def test_retry_returns_original_reservation_for_reordered_payload(client, db_session, room_type):
+def test_retry_returns_original_reservation_for_reordered_payload(client, db_session, room_type, caplog):
+    caplog.set_level(logging.INFO, logger="hotel_booking.api")
     add_inventory(db_session, room_type.id, (CHECK_IN, 2, 0), (SECOND_NIGHT, 2, 0))
     key = uuid4().hex
 
@@ -275,6 +297,11 @@ def test_retry_returns_original_reservation_for_reordered_payload(client, db_ses
 
     assert retry.status_code == 200
     assert retry.json() == {**original.model_dump(), "status_url": accepted["status_url"]}
+    retry_log = json.loads(caplog.records[-1].getMessage())
+    assert retry_log["request_id"] == retry.headers["X-Request-ID"]
+    assert retry_log["booking_request_id"] == original.id
+    assert retry_log["booking_status"] == "CONFIRMED"
+    assert retry_log["replayed"] is True
     assert reserved_counts(db_session, room_type.id) == [2, 2]
     assert db_session.scalars(
         select(Reservation.id).where(Reservation.room_type_id == room_type.id)
@@ -471,7 +498,10 @@ def cancel_booking(client, reservation_id):
     return client.post(f"/reservations/{reservation_id}/cancel")
 
 
-def test_cancellation_releases_each_night_once(client, db_session, room_type, before_check_in, monkeypatch):
+def test_cancellation_releases_each_night_once(
+    client, db_session, room_type, before_check_in, monkeypatch, caplog
+):
+    caplog.set_level(logging.INFO, logger="hotel_booking.api")
     add_inventory(db_session, room_type.id, (CHECK_IN, 4, 1), (SECOND_NIGHT, 4, 0), (CHECK_OUT, 4, 1))
     accepted = submit_booking(client, room_type.id)
     booking = process_booking_request(db_session, accepted["id"])
@@ -482,6 +512,12 @@ def test_cancellation_releases_each_night_once(client, db_session, room_type, be
     cancelled = cancel_booking(client, reservation_id)
     assert cancelled.status_code == 200
     assert cancelled.json()["status"] == "CANCELLED"
+    outcome = db_session.scalars(cancellation_event_query(booking.id)).one()
+    cancellation_log = json.loads(caplog.records[-1].getMessage())
+    assert cancellation_log["request_id"] == cancelled.headers["X-Request-ID"]
+    assert cancellation_log["booking_request_id"] == booking.id
+    assert cancellation_log["event_id"] == outcome.id
+    assert cancellation_log["booking_status"] == "CANCELLED"
     assert reserved_counts(db_session, room_type.id) == [1, 0, 1]
     assert client.get(f"/reservations/{reservation_id}").json() == cancelled.json()
     assert client.get(accepted["status_url"]).json() == booking.model_dump()
@@ -563,27 +599,28 @@ def test_invalid_inventory_prevents_partial_cancellation(
     assert client.get(f"/reservations/{reservation_id}").json()["status"] == "CONFIRMED"
 
 
-def test_cancellation_failure_rolls_back_inventory_and_status(client, db_session, room_type, before_check_in):
-    add_inventory(db_session, room_type.id, (CHECK_IN, 2, 0), (SECOND_NIGHT, 2, 0))
-    accepted = submit_booking(client, room_type.id)
-    booking = process_booking_request(db_session, accepted["id"])
-    assert booking.status == "CONFIRMED"
-    reservation_id = booking.reservation_id
-    connection = db_session.get_bind()
+def test_cancellation_event_failure_rolls_back_cancellation(concurrent_room, before_check_in):
+    engine, room_id, headers = concurrent_room
+    reservation_id = book_last_rooms(engine, room_id, headers)
 
-    def fail_after_reservation_update(conn, cursor, statement, parameters, context, executemany):
-        if statement.startswith("UPDATE reservations"):
+    def fail_after_outcome_insert(conn, cursor, statement, parameters, context, executemany):
+        if statement.startswith("INSERT INTO outbox_events"):
+            assert parameters["event_type"] == "booking.cancelled"
             raise RuntimeError("simulated cancellation failure")
 
-    event.listen(connection, "after_cursor_execute", fail_after_reservation_update)
+    event.listen(engine, "after_cursor_execute", fail_after_outcome_insert)
     try:
-        with pytest.raises(RuntimeError, match="simulated cancellation failure"):
-            cancel_booking(client, reservation_id)
+        with TestClient(app, headers=headers) as client:
+            with pytest.raises(RuntimeError, match="simulated cancellation failure"):
+                cancel_booking(client, reservation_id)
     finally:
-        event.remove(connection, "after_cursor_execute", fail_after_reservation_update)
+        event.remove(engine, "after_cursor_execute", fail_after_outcome_insert)
 
-    assert reserved_counts(db_session, room_type.id) == [2, 2]
-    assert client.get(f"/reservations/{reservation_id}").json()["status"] == "CONFIRMED"
+    with Session(engine) as session:
+        assert reserved_counts(session, room_id) == [1, 1]
+        reservation = session.get(Reservation, reservation_id)
+        assert reservation.status == "CONFIRMED"
+        assert session.scalar(cancellation_event_query(reservation.booking_request_id)) is None
 
 
 @pytest.fixture
@@ -843,6 +880,12 @@ def book_last_rooms(engine, room_id, headers):
     return booking.reservation_id
 
 
+def cancellation_event_query(request_id):
+    return select(OutboxEvent).where(
+        OutboxEvent.booking_request_id == request_id, OutboxEvent.event_type == "booking.cancelled"
+    )
+
+
 def test_simultaneous_cancellations_release_each_night_once(concurrent_room, before_check_in):
     engine, room_id, headers = concurrent_room
     reservation_id = book_last_rooms(engine, room_id, headers)
@@ -857,7 +900,23 @@ def test_simultaneous_cancellations_release_each_night_once(concurrent_room, bef
     assert first.json()["status"] == "CANCELLED"
     with Session(engine) as session:
         assert reserved_counts(session, room_id) == [0, 0]
-        assert session.get(Reservation, reservation_id).status == "CANCELLED"
+        reservation = session.get(Reservation, reservation_id)
+        assert reservation.status == "CANCELLED"
+        request_id = reservation.booking_request_id
+        outcome = session.scalars(cancellation_event_query(request_id)).one()
+        assert outcome.payload == {
+            "booking_request_id": request_id,
+            "reservation_id": reservation_id,
+            "partner_id": session.get(BookingRequest, request_id).client_id,
+        }
+        assert outcome.created_at.utcoffset() is not None
+        event_id = outcome.id
+
+    with TestClient(app, headers=headers) as client:
+        assert cancel_booking(client, reservation_id).json() == first.json()
+
+    with Session(engine) as session:
+        assert session.scalars(cancellation_event_query(request_id)).one().id == event_id
 
 
 @pytest.mark.parametrize("cancel_locks_first", [True, False], ids=["cancellation-first", "booking-first"])

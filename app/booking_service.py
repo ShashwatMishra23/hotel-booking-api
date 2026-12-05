@@ -6,7 +6,7 @@ from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.models import BookingRequest, DailyInventory, Reservation, RoomType
+from app.models import BookingRequest, DailyInventory, OutboxEvent, Reservation, RoomType
 
 
 class BookingRequestNotFound(LookupError):
@@ -79,6 +79,21 @@ def stored_booking_result(db: Session, request: BookingRequest) -> BookingResult
     return booking_result(request, reservation_id)
 
 
+def record_booking_outcome(
+    db: Session,
+    event_type: Literal["booking.confirmed", "booking.rejected", "booking.cancelled"],
+    request_id: int,
+    partner_id: str,
+    reservation_id: int | None,
+) -> OutboxEvent:
+    payload: dict[str, int | str] = {"booking_request_id": request_id, "partner_id": partner_id}
+    if reservation_id is not None:
+        payload["reservation_id"] = reservation_id
+    event = OutboxEvent(event_type=event_type, booking_request_id=request_id, payload=payload)
+    db.add(event)
+    return event
+
+
 def process_booking_request(db: Session, request_id: int) -> BookingResult:
     """Process a stored request in the caller's transaction, or return its current result."""
     request = lock_booking_request(db, request_id)
@@ -90,6 +105,7 @@ def process_booking_request(db: Session, request_id: int) -> BookingResult:
     except ActiveRoomTypeNotFound:
         request.status = "REJECTED"
         request.rejection_reason = "INACTIVE_ROOM_TYPE"
+        record_booking_outcome(db, "booking.rejected", request.id, request.client_id, None)
         db.flush()
         return booking_result(request, reservation_id=None)
 
@@ -115,4 +131,7 @@ def process_booking_request(db: Session, request_id: int) -> BookingResult:
 
     request.status = "CONFIRMED" if reservation is not None else "REJECTED"
     db.flush()
-    return booking_result(request, reservation.id if reservation is not None else None)
+    reservation_id = reservation.id if reservation is not None else None
+    event_type = "booking.confirmed" if reservation is not None else "booking.rejected"
+    record_booking_outcome(db, event_type, request.id, request.client_id, reservation_id)
+    return booking_result(request, reservation_id)

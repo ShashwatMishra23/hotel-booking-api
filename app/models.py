@@ -120,6 +120,15 @@ class OutboxEvent(Base):
             "id",
             postgresql_where=text("published_at IS NULL"),
         ),
+        Index(
+            "uq_outbox_events_booking_outcome",
+            "booking_request_id",
+            "event_type",
+            unique=True,
+            postgresql_where=text(
+                "event_type IN ('booking.confirmed', 'booking.rejected', 'booking.cancelled')"
+            ),
+        ),
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)

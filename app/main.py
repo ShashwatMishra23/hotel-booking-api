@@ -1,6 +1,10 @@
+import logging
+from contextlib import asynccontextmanager
 from datetime import date
+from uuid import uuid4
 
-from fastapi import Depends, FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi.responses import JSONResponse
 from sqlalchemy import and_, func, select, text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
@@ -8,10 +12,48 @@ from sqlalchemy.orm import Session
 from app.booking import router as booking_router
 from app.booking import validate_stay
 from app.database import get_db
+from app.log_events import configure_logging, log_event
 from app.models import DailyInventory, RoomType
 
-app = FastAPI(title="Hotel Booking API")
+logger = logging.getLogger("hotel_booking.api")
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    configure_logging()
+    yield
+
+
+app = FastAPI(title="Hotel Booking API", lifespan=lifespan)
 app.include_router(booking_router)
+
+
+@app.middleware("http")
+async def log_request(request: Request, call_next):
+    request_id = uuid4().hex
+    request.state.request_id = request_id
+    fields = request.state.log_fields = {"request_id": request_id, "method": request.method}
+    try:
+        response = await call_next(request)
+    except SQLAlchemyError as error:
+        fields["error_type"] = type(error).__name__
+        response = JSONResponse({"detail": "Internal Server Error"}, status_code=500)
+    except Exception as error:
+        log_event(logger, logging.ERROR, "api.request.failed", **fields, error_type=type(error).__name__)
+        raise
+
+    route = getattr(request.scope.get("route"), "path", None)
+    response.headers["X-Request-ID"] = request_id
+    failed = response.status_code >= 500
+    log_event(
+        logger,
+        logging.ERROR if failed else logging.INFO,
+        "api.request.failed" if failed else "api.request.completed",
+        **fields,
+        route=route,
+        status_code=response.status_code,
+    )
+    return response
 
 
 @app.get("/health")

@@ -17,6 +17,7 @@ from app.booking_service import (
     BookingResult,
     booking_result,
     lock_inventory,
+    record_booking_outcome,
     require_active_room_type,
 )
 from app.database import get_db
@@ -98,10 +99,12 @@ def existing_booking_result(
     responses={404: {"description": "Booking request not found"}},
 )
 def get_booking_request(
+    http_request: Request,
     request_id: Annotated[int, Path(gt=0, le=MAX_POSTGRES_INTEGER)],
     client_id: Annotated[str, Depends(get_authenticated_partner_id)],
     db: Session = Depends(get_db),
 ) -> BookingResult:
+    http_request.state.log_fields["booking_request_id"] = request_id
     result = db.execute(
         select(BookingRequest, Reservation.id)
         .outerjoin(Reservation, Reservation.booking_request_id == BookingRequest.id)
@@ -119,6 +122,7 @@ def get_booking_request(
     responses={404: {"description": "Reservation not found"}},
 )
 def get_reservation(
+    http_request: Request,
     reservation_id: Annotated[int, Path(gt=0, le=MAX_POSTGRES_INTEGER)],
     client_id: Annotated[str, Depends(get_authenticated_partner_id)],
     db: Session = Depends(get_db),
@@ -127,6 +131,9 @@ def get_reservation(
     if reservation is None:
         raise HTTPException(status_code=404, detail="Reservation not found")
 
+    http_request.state.log_fields.update(
+        booking_request_id=reservation.booking_request_id, reservation_id=reservation.id
+    )
     return ReservationDetails.model_validate(reservation)
 
 
@@ -138,6 +145,7 @@ def get_reservation(
     },
 )
 def cancel_reservation(
+    http_request: Request,
     reservation_id: Annotated[int, Path(gt=0, le=MAX_POSTGRES_INTEGER)],
     client_id: Annotated[str, Depends(get_authenticated_partner_id)],
     db: Session = Depends(get_db),
@@ -150,7 +158,10 @@ def cancel_reservation(
         )
         if reservation is None:
             raise HTTPException(status_code=404, detail="Reservation not found")
+        fields = http_request.state.log_fields
+        fields.update(booking_request_id=reservation.booking_request_id, reservation_id=reservation.id)
         if reservation.status == "CANCELLED":
+            fields.update(booking_status="CANCELLED", replayed=True)
             return ReservationDetails.model_validate(reservation)
 
         inventory = lock_inventory(
@@ -166,8 +177,15 @@ def cancel_reservation(
         for row in inventory:
             row.reserved -= reservation.quantity
         reservation.status = "CANCELLED"
+        outcome = record_booking_outcome(
+            db, "booking.cancelled", reservation.booking_request_id, client_id, reservation.id
+        )
         db.flush()
-        return ReservationDetails.model_validate(reservation)
+        event_id = outcome.id
+        details = ReservationDetails.model_validate(reservation)
+
+    fields.update(event_id=event_id, booking_status=details.status)
+    return details
 
 
 @router.post(
@@ -197,6 +215,8 @@ def create_booking_request(
     details = booking.model_dump()
     # Hash the validated fields in model order to match fingerprints already stored.
     fingerprint = sha256(booking.model_dump_json().encode("utf-8")).hexdigest()
+    fields = http_request.state.log_fields
+    event_id = None
 
     try:
         with db.begin():
@@ -215,15 +235,21 @@ def create_booking_request(
                 # Read Committed gives this new statement a snapshot of the winner's result.
                 result = existing_booking_result(db, client_id, idempotency_key, fingerprint)
                 response.status_code = status.HTTP_200_OK
+                fields["replayed"] = True
             else:
+                fields["booking_request_id"] = booking_request.id
                 require_active_room_type(db, booking_request.room_type_id)
-                db.add(
-                    OutboxEvent(
-                        event_type="booking.requested",
-                        booking_request_id=booking_request.id,
-                        payload={"booking_request_id": booking_request.id},
-                    )
+                event = OutboxEvent(
+                    event_type="booking.requested",
+                    booking_request_id=booking_request.id,
+                    payload={
+                        "booking_request_id": booking_request.id,
+                        "request_id": http_request.state.request_id,
+                    },
                 )
+                db.add(event)
+                db.flush()
+                event_id = event.id
                 result = booking_result(booking_request, reservation_id=None)
     except ActiveRoomTypeNotFound:
         raise HTTPException(status_code=404, detail="Active room type not found") from None
@@ -233,6 +259,9 @@ def create_booking_request(
             raise HTTPException(status_code=404, detail="Active room type not found") from None
         raise
 
+    fields.update(booking_request_id=result.id, booking_status=result.status)
+    if event_id is not None:
+        fields["event_id"] = event_id
     return BookingSubmission(
         **result.model_dump(),
         status_url=http_request.url_for("get_booking_request", request_id=result.id).path,
