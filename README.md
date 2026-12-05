@@ -54,7 +54,7 @@ With PostgreSQL running and `DATABASE_URL` configured in `.env`, apply all migra
 python -m alembic upgrade head
 ```
 
-The initial revision is an empty baseline. Later revisions create `room_types` and `daily_inventory`. Alembic uses its `alembic_version` table to track the applied revision. To inspect the current revision, run `python -m alembic current`.
+The initial revision is an empty baseline. Later revisions create `room_types`, `daily_inventory`, `booking_requests`, and `reservations`. Alembic uses its `alembic_version` table to track the applied revision. To inspect the current revision, run `python -m alembic current`.
 
 For future changes, define models using `Base` from `app.database` and import their modules in `alembic/env.py` so Alembic can see their metadata. With the database upgraded to the current head, generate a migration:
 
@@ -94,9 +94,75 @@ A stay must be between 1 and 30 nights. Invalid dates and stay lengths return HT
 
 Availability is a snapshot. Checking it does not reserve rooms, and the count can change before a reservation is made.
 
+## Booking requests and reservations
+
+A booking request records a booking attempt and its outcome, including pending, rejected, and review cases that may never create a reservation. The idempotency key is unique per client, and the request fingerprint lets the booking handler compare the details of a retry with the original. A reservation records a booking that was created. Each request can have at most one reservation, and cancelling it preserves the original request and its outcome.
+
+Both tables reference a room type and require a positive quantity and a check-out date after check-in. Booking requests start as `PENDING` and may become `CONFIRMED`, `REJECTED`, or `NEEDS_REVIEW`. Reservations start as `CONFIRMED` and may become `CANCELLED`.
+
+The default client ID, `development-client`, is shared by local development requests. It is a fixed placeholder and does not provide production authentication or identify individual callers.
+
+### Submit a booking request
+
+Send `POST /booking-requests` with an `Idempotency-Key` header (1–255 characters, including at least one non-whitespace character) and a JSON body:
+
+```json
+{"room_type_id": 1, "check_in": "2026-12-15", "check_out": "2026-12-18", "quantity": 2}
+```
+
+The stay includes check-in and excludes check-out. It must span 1–30 nights, and quantity must be a positive integer. An unknown or inactive room type returns HTTP 404. Invalid input returns HTTP 422. Keys are scoped to the client. A matching retry returns HTTP 200, and reusing the same key with different booking details returns HTTP 409.
+
+HTTP 201 indicates that a booking request was recorded. The response contains `id`, `status`, `reservation_id`, and `rejection_reason`. A `CONFIRMED` response includes a reservation ID. A `REJECTED` response has a null reservation ID and a reason of `MISSING_INVENTORY` or `INSUFFICIENT_INVENTORY`.
+
+1. The server validates the input and hashes the normalized room type ID, dates, and quantity.
+2. Inside the transaction, it tries to insert a `PENDING` request with `ON CONFLICT DO NOTHING` against the unique client and key constraint. If a concurrent insert owns the key, PostgreSQL waits for that transaction to finish.
+3. If a request already owns the key, a fresh read returns its current result for a matching fingerprint or HTTP 409 for different details. The replay does not recheck room availability or allocate inventory.
+4. If the insert succeeds, the server checks and locks the active room type, then locks the inventory rows in ascending stay-date order with `SELECT ... FOR UPDATE`.
+5. If every night has space, it increments the reserved count for each night, creates one reservation, and records `CONFIRMED`. Otherwise, it records `REJECTED` and leaves all inventory counts unchanged.
+6. Exiting the transaction commits all writes and releases the locks. An exception rolls back all writes and releases the locks, so the key is available for another attempt. The operation makes no external service calls inside the transaction.
+
+If the original transaction commits but its HTTP response is lost, resubmit the same details and key. The server returns HTTP 200 with the same booking request ID and its saved result, including the original reservation ID if confirmed. If the original transaction rolled back, the retry can claim the key and process the booking.
+
+If two requests with different keys compete for the last room, the first to lock the inventory row can confirm. The second waits for that lock. Under PostgreSQL's default Read Committed isolation, it then reads the committed reserved count and records a rejection. If the first request rolls back, the second can still claim the available room.
+
+### Look up a booking request or reservation
+
+`GET /booking-requests/{request_id}` returns HTTP 200 with the same fields as the submission response. Use the `id` from `POST /booking-requests` as `request_id`.
+
+```json
+{"id": 42, "status": "CONFIRMED", "reservation_id": 17, "rejection_reason": null}
+```
+
+A rejected request has `status: "REJECTED"`, a null `reservation_id`, and a `rejection_reason` such as `"INSUFFICIENT_INVENTORY"`. The request status can also be `PENDING` or `NEEDS_REVIEW`.
+
+`GET /reservations/{reservation_id}` returns HTTP 200 with the reservation and its originating `booking_request_id`. Use the `reservation_id` from the booking request response.
+
+```json
+{
+  "id": 17,
+  "booking_request_id": 42,
+  "room_type_id": 1,
+  "check_in": "2026-12-15",
+  "check_out": "2026-12-18",
+  "quantity": 2,
+  "status": "CONFIRMED",
+  "created_at": "2026-12-05T10:30:00Z"
+}
+```
+
+A reservation's status is `CONFIRMED` or `CANCELLED`, and its creation timestamp includes a timezone. Both lookups scope results to the fixed development client using the booking request's owner. Unknown IDs and records owned by a different client return HTTP 404 with `{"detail":"Booking request not found"}` or `{"detail":"Reservation not found"}`. Invalid path IDs, such as zero or non-numeric values, return HTTP 422.
+
+### Cancel a reservation
+
+Send `POST /reservations/{reservation_id}/cancel` with no body. The request uses the fixed development client and the same ownership check as the reservation lookup. HTTP 200 returns the reservation in the same shape as the GET endpoint, with `status: "CANCELLED"`. Repeating the cancellation returns that state even after check-in, without releasing inventory again. The original booking request retains its recorded booking outcome.
+
+A confirmed reservation can be cancelled only when the hotel's local calendar date is earlier than `check_in`. The server determines today from its current clock in the IANA timezone configured by `HOTEL_TIMEZONE` in `.env` (for example, `Asia/Kolkata`). The default is `UTC`. The cutoff is midnight at the start of check-in day in that timezone, regardless of the caller's timezone.
+
+The transaction locks the reservation before reading its status, then locks the inventory rows in ascending stay-date order, just as booking does. It releases the reservation's quantity for every night and records `CANCELLED` together. Unknown reservations and reservations owned by a different client return HTTP 404. A first cancellation on or after check-in, or inventory that cannot be released consistently, returns HTTP 409 with an explanation.
+
 ## PostgreSQL tests
 
-The room type, daily inventory, and availability tests use transactions that are rolled back after each test. Create a **separate test database** and point `TEST_DATABASE_URL` to it; do not use a production database. Apply migrations to that database before running pytest. For example, if your configured PostgreSQL user is `hotel`, create an empty `hotel_test` database and run:
+The room type, daily inventory, availability, and booking constraint tests use transactions that are rolled back after each test. The concurrency tests use separate committed transactions and clean up their test rooms afterward. The booking migration test creates and drops an isolated schema, so the test database user needs permission to create schemas. Create a **separate test database** and point `TEST_DATABASE_URL` to it; do not use a production database. Apply migrations to that database before running pytest. For example, if your configured PostgreSQL user is `hotel`, create an empty `hotel_test` database and run:
 
 ```powershell
 docker compose exec db createdb -U hotel hotel_test

@@ -5,11 +5,13 @@ from sqlalchemy import and_, func, select, text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
+from app.booking import router as booking_router
+from app.booking import validate_stay
 from app.database import get_db
 from app.models import DailyInventory, RoomType
 
 app = FastAPI(title="Hotel Booking API")
-MAX_STAY_NIGHTS = 30
+app.include_router(booking_router)
 
 
 @app.get("/health")
@@ -43,11 +45,7 @@ def get_availability(
     check_out: date,
     db: Session = Depends(get_db),
 ) -> dict[str, int]:
-    nights = (check_out - check_in).days
-    if nights <= 0:
-        raise HTTPException(status_code=422, detail="check_out must be after check_in")
-    if nights > MAX_STAY_NIGHTS:
-        raise HTTPException(status_code=422, detail=f"Stay cannot exceed {MAX_STAY_NIGHTS} nights")
+    nights = validate_stay(check_in, check_out)
 
     statement = (
         select(
