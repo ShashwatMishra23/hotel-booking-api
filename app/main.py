@@ -1,16 +1,19 @@
 import logging
 from contextlib import asynccontextmanager
 from datetime import date
+from pathlib import Path
 from uuid import uuid4
 
 from fastapi import Depends, FastAPI, HTTPException, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
 from sqlalchemy import and_, func, select, text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.booking import router as booking_router
 from app.booking import validate_stay
+from app.console import router as console_router
 from app.database import get_db
 from app.log_events import configure_logging, log_event
 from app.models import DailyInventory, RoomType
@@ -26,6 +29,15 @@ async def lifespan(_app: FastAPI):
 
 app = FastAPI(title="Hotel Booking API", lifespan=lifespan)
 app.include_router(booking_router)
+app.include_router(console_router)
+
+demo_directory = Path(__file__).with_name("demo")
+app.mount("/demo/assets", StaticFiles(directory=demo_directory / "assets"), name="demo_assets")
+
+
+@app.get("/demo", include_in_schema=False)
+def booking_demo():
+    return FileResponse(demo_directory / "index.html")
 
 
 @app.middleware("http")

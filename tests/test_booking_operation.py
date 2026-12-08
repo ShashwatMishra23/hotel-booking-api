@@ -5,16 +5,19 @@ from datetime import date, datetime, timedelta, timezone
 from secrets import token_urlsafe
 from threading import Barrier, Event
 from time import monotonic, sleep
+from unittest.mock import Mock
 from uuid import uuid4
 
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import delete, event, insert, select, text
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, sessionmaker
 
 from app import booking as booking_api
+from app import booking_service
 from app.auth import hash_credential
 from app.booking_service import process_booking_request
+from app.booking_worker import process_message
 from app.database import get_db
 from app.main import app
 from app.models import BookingRequest, DailyInventory, OutboxEvent, Partner, Reservation, RoomType
@@ -441,6 +444,64 @@ def test_invalid_booking_input_returns_422(client, room_type, overrides):
     assert post_booking(client, room_id, **details).status_code == 422
 
 
+def test_elapsed_stay_is_rejected_at_intake(client, db_session, room_type, monkeypatch):
+    monkeypatch.setattr(booking_api, "hotel_today", lambda: CHECK_OUT + timedelta(days=1))
+    add_inventory(db_session, room_type.id, (CHECK_IN, 2, 0), (SECOND_NIGHT, 2, 0))
+
+    response = post_booking(client, room_type.id)
+
+    assert response.status_code == 422
+    assert response.json() == {"detail": "check_in cannot be before the hotel's current date"}
+    assert reserved_counts(db_session, room_type.id) == [0, 0]
+    assert db_session.scalar(select(BookingRequest).where(BookingRequest.room_type_id == room_type.id)) is None
+    assert db_session.scalar(
+        select(OutboxEvent)
+        .join(BookingRequest, OutboxEvent.booking_request_id == BookingRequest.id)
+        .where(BookingRequest.room_type_id == room_type.id)
+    ) is None
+
+
+def test_worker_rejects_a_stay_that_expires_while_queued(client, db_session, room_type, monkeypatch):
+    current_day = CHECK_IN
+    monkeypatch.setattr(booking_api, "hotel_today", lambda: current_day)
+    monkeypatch.setattr(booking_service, "hotel_today", lambda: current_day)
+    add_inventory(db_session, room_type.id, (CHECK_IN, 2, 0), (SECOND_NIGHT, 2, 0))
+    key = uuid4().hex
+    accepted = submit_booking(client, room_type.id, key=key)
+    intake = db_session.scalars(
+        select(OutboxEvent).where(OutboxEvent.booking_request_id == accepted["id"])
+    ).one()
+    message = {
+        "ReceiptHandle": "elapsed",
+        "Body": json.dumps({"event_id": intake.id, "event_type": intake.event_type, "payload": intake.payload}),
+    }
+
+    current_day = CHECK_OUT + timedelta(days=1)
+    sessions = sessionmaker(bind=db_session.get_bind(), join_transaction_mode="create_savepoint")
+    sqs = Mock()
+    process_message(sessions, sqs, "test-queue", message)
+
+    sqs.delete_message.assert_called_once_with(QueueUrl="test-queue", ReceiptHandle="elapsed")
+    assert client.get(accepted["status_url"]).json() == {
+        "id": accepted["id"],
+        "status": "REJECTED",
+        "reservation_id": None,
+        "rejection_reason": "CHECK_IN_PASSED",
+    }
+    assert reserved_counts(db_session, room_type.id) == [0, 0]
+    assert db_session.scalar(select(Reservation.id).where(Reservation.booking_request_id == accepted["id"])) is None
+    assert db_session.scalars(
+        select(OutboxEvent.event_type)
+        .where(OutboxEvent.booking_request_id == accepted["id"])
+        .order_by(OutboxEvent.id)
+    ).all() == ["booking.requested", "booking.rejected"]
+
+    replay = post_booking(client, room_type.id, key=key)
+    assert replay.status_code == 200
+    assert replay.json()["id"] == accepted["id"]
+    assert replay.json()["rejection_reason"] == "CHECK_IN_PASSED"
+
+
 def test_idempotency_key_is_required(client, room_type):
     response = client.post(
         "/booking-requests",
@@ -543,7 +604,7 @@ def test_cancellation_cutoff_uses_hotel_date(
             return cls(2030, 1, 1, 1, tzinfo=timezone.utc).astimezone(tz)
 
     monkeypatch.setenv("HOTEL_TIMEZONE", hotel_timezone)
-    monkeypatch.setattr(booking_api, "datetime", FrozenDateTime)
+    monkeypatch.setattr(booking_service, "datetime", FrozenDateTime)
     add_inventory(db_session, room_type.id, (CHECK_IN, 2, 0), (SECOND_NIGHT, 2, 0))
     accepted = submit_booking(client, room_type.id)
     booking = process_booking_request(db_session, accepted["id"])

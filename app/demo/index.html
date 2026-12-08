@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Booking Console</title>
+  <link rel="stylesheet" href="demo/assets/console.css">
+  <script type="module" src="demo/assets/console.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a class="wordmark" href="" aria-label="Booking Console home"><span class="brand-mark" aria-hidden="true">BC</span> Booking Console</a>
+      <a class="docs-link" href="docs">API docs <span aria-hidden="true">↗</span></a>
+    </div>
+  </header>
+  <main class="workspace">
+    <div class="hero">
+      <p class="endpoint"><strong>POST</strong> /demo/booking-requests</p>
+      <h1>Booking request runner</h1>
+      <p>Send a batch of booking requests and inspect the API response for each one.</p>
+    </div>
+    <div class="layout">
+      <section class="panel form-panel" aria-labelledby="batch-heading">
+        <h2 id="batch-heading">Configure batch</h2>
+        <form id="batch-form">
+          <fieldset id="batch-fields">
+            <div class="field">
+              <label for="room">Room type</label>
+              <select id="room" required disabled><option value="">Loading room types…</option></select>
+              <p id="room-note" class="field-note" role="status" hidden></p>
+              <button id="reload-rooms" type="button" class="quiet-button" hidden>Reload room types</button>
+            </div>
+            <div class="form-row">
+              <div class="field"><label for="check-in">Check-in</label><input id="check-in" type="date" required></div>
+              <div class="field"><label for="check-out">Check-out</label><input id="check-out" type="date" required></div>
+            </div>
+            <div class="form-row">
+              <div class="field"><label for="quantity">Rooms per request</label><input id="quantity" type="number" value="1" min="1" max="2147483647" step="1" required></div>
+              <div class="field"><label for="count">Batch size</label><input id="count" type="number" value="5" min="1" max="20" step="1" aria-describedby="count-note" required></div>
+            </div>
+            <p id="count-note" class="field-note">1–20 parallel requests. Each uses a unique idempotency key.</p>
+          </fieldset>
+          <button id="send" class="primary" type="submit" disabled>Send 5 booking requests <span aria-hidden="true">→</span></button>
+        </form>
+        <details class="room-manager">
+          <summary>Manage room categories</summary>
+          <p class="field-note">Set capacity per night for today and the next 45 nights.</p>
+          <div id="room-capacities"></div>
+          <form id="new-category">
+            <div class="field">
+              <label for="category-name">New category name</label>
+              <input id="category-name" type="text" maxlength="100" required placeholder="e.g. Family suite">
+            </div>
+            <div class="capacity-row">
+              <div class="field">
+                <label for="category-capacity">Nightly rooms</label>
+                <input id="category-capacity" type="number" value="5" min="0" max="2147483647" step="1" required>
+              </div>
+              <button type="submit" class="secondary">Add category</button>
+            </div>
+          </form>
+          <p id="room-change" class="field-note" role="status"></p>
+        </details>
+      </section>
+
+      <section class="panel results-panel" aria-labelledby="responses-heading">
+        <header class="panel-header">
+          <h2 id="responses-heading">API responses</h2>
+          <p id="batch-status" class="progress" role="status">No batch sent</p>
+        </header>
+        <div id="empty" class="empty">
+          <span class="terminal-mark" aria-hidden="true">&gt;_</span>
+          <h3>Waiting for requests</h3>
+          <p>Send a batch to see the HTTP status and response body for each request.</p>
+        </div>
+        <div id="responses" class="responses" hidden>
+          <div class="request-order">
+            <h3 id="request-order-heading">Acceptance order</h3>
+            <ol id="request-list" class="request-list" aria-labelledby="request-order-heading"></ol>
+          </div>
+          <div class="terminal">
+            <div class="terminal-header"><h3 id="result-heading"></h3><span id="result-status"></span></div>
+            <p id="request-id" class="request-id" hidden></p>
+            <p id="booking-rank" class="request-id" hidden></p>
+            <p id="booking-outcome" class="booking-outcome" role="status" hidden></p>
+            <p id="booking-reason" class="booking-reason" hidden></p>
+            <pre id="result-body" tabindex="0" aria-label="Original API response body"></pre>
+          </div>
+        </div>
+        <footer class="panel-footer">Rank shows the order the API accepted bookings in this batch. Outcomes update automatically.</footer>
+      </section>
+    </div>
+  </main>
+</body>
+</html>

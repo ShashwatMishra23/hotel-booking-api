@@ -1,15 +1,19 @@
 from datetime import date, datetime, timezone
 from pathlib import Path
+from unittest.mock import Mock
 from uuid import uuid4
 
 import pytest
 from alembic import command
 from alembic.config import Config
-from sqlalchemy import inspect, text
+from sqlalchemy import create_engine, inspect, select, text
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import sessionmaker
 from sqlalchemy.schema import CreateSchema, DropSchema
 
+from app.booking_worker import process_message
 from app.models import BookingRequest, OutboxEvent, Partner, Reservation, RoomType
+from app.outbox_publisher import publish_next_event
 
 
 CHECK_IN = date(2030, 1, 2)
@@ -263,9 +267,42 @@ def test_booking_migration_upgrade_and_downgrade(db_session, monkeypatch):
         unpublished_index = next(index for index in indexes if index["name"] == "ix_outbox_events_unpublished")
         assert unpublished_index["column_names"] == ["created_at", "id"]
         assert unpublished_index["dialect_options"]["postgresql_where"].strip("()") == "published_at IS NULL"
-        with engine.connect() as connection:
-            assert connection.scalar(text(f"SELECT count(*) FROM {schema}.outbox_events")) == 0
         command.check(config)
+
+        legacy_engine = create_engine(url)
+        sessions = sessionmaker(legacy_engine)
+        try:
+            with sessions.begin() as db:
+                intake = db.scalars(select(OutboxEvent)).one()
+                assert intake.event_type == "booking.requested"
+                assert intake.payload == {"booking_request_id": request_id}
+                assert intake.published_at is None
+                event_id = intake.id
+
+            # Reapplying the backfill preserves the ID and does not add another event.
+            command.downgrade(config, "0007_booking_outcomes")
+            command.upgrade(config, "head")
+            with sessions.begin() as db:
+                assert db.scalars(select(OutboxEvent.id)).one() == event_id
+                db.execute(text(
+                    "INSERT INTO daily_inventory (room_type_id, stay_date, capacity) VALUES "
+                    "(:room, '2030-01-02', 1), (:room, '2030-01-03', 1)"
+                ), {"room": room_type_id})
+                sqs = Mock()
+                assert publish_next_event(db, sqs, "test-queue")
+
+            process_message(sessions, sqs, "test-queue", {
+                "ReceiptHandle": "backfilled",
+                "Body": sqs.send_message.call_args.kwargs["MessageBody"],
+            })
+            sqs.delete_message.assert_called_once()
+            with sessions() as db:
+                assert db.get(BookingRequest, request_id).status == "CONFIRMED"
+                assert db.scalars(
+                    select(Reservation).where(Reservation.booking_request_id == request_id)
+                ).one().status == "CONFIRMED"
+        finally:
+            legacy_engine.dispose()
 
         command.downgrade(config, "0005_partner_auth")
         assert set(inspect(engine).get_table_names(schema=schema)) == partner_tables

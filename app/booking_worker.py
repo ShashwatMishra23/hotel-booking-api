@@ -12,7 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field, PositiveInt, ValidationError
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 
-from app.booking_service import BookingRequestNotFound, process_booking_request
+from app.booking_service import BookingRequestNotFound, InvalidHotelTimezone, process_booking_request
 from app.database import get_session_factory
 from app.log_events import configure_logging, log_event
 from app.sqs import create_sqs_client, get_queue_url
@@ -75,7 +75,7 @@ def process_message(
     try:
         with sessions.begin() as db:
             result = process_booking_request(db, booking_request_id)
-    except (BookingRequestNotFound, SQLAlchemyError) as error:
+    except (BookingRequestNotFound, InvalidHotelTimezone, SQLAlchemyError) as error:
         log_event(logger, logging.WARNING, "booking.processing.failed", **context, error_type=type(error).__name__)
         return
 

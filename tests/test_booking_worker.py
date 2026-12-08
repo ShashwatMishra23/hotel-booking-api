@@ -375,7 +375,7 @@ def test_recovery_requires_matching_event_and_review(dead_letter_booking):
     with pytest.raises(RecoveryError, match="does not identify"):
         with sessions.begin() as db:
             mark_for_review(db, request_id, -1)
-    with pytest.raises(RecoveryError, match="mark the booking for review first"):
+    with pytest.raises(RecoveryError, match="Mark the pending booking for review"):
         with sessions.begin() as db:
             replay_booking(db, request_id, event_id)
 

@@ -121,6 +121,12 @@ class OutboxEvent(Base):
             postgresql_where=text("published_at IS NULL"),
         ),
         Index(
+            "uq_outbox_events_booking_requested",
+            "booking_request_id",
+            unique=True,
+            postgresql_where=text("event_type = 'booking.requested'"),
+        ),
+        Index(
             "uq_outbox_events_booking_outcome",
             "booking_request_id",
             "event_type",

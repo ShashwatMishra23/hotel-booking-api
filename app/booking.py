@@ -1,8 +1,6 @@
 from datetime import date, datetime
 from hashlib import sha256
-from os import getenv
 from typing import Annotated, Literal
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Path, Request, Response, status
 from pydantic import BaseModel, ConfigDict, Field
@@ -15,7 +13,9 @@ from app.auth import get_authenticated_partner_id
 from app.booking_service import (
     ActiveRoomTypeNotFound,
     BookingResult,
+    InvalidHotelTimezone,
     booking_result,
+    hotel_today as local_hotel_date,
     lock_inventory,
     record_booking_outcome,
     require_active_room_type,
@@ -26,6 +26,7 @@ from app.models import BookingRequest, OutboxEvent, Reservation
 router = APIRouter()
 MAX_STAY_NIGHTS = 30
 MAX_POSTGRES_INTEGER = 2_147_483_647
+IdempotencyKey = Annotated[str, Header(alias="Idempotency-Key", min_length=1, max_length=255, pattern=r"\S")]
 
 
 class BookingInput(BaseModel):
@@ -71,10 +72,9 @@ def reservation_for_client(reservation_id: int, client_id: str) -> Select[tuple[
 
 def hotel_today() -> date:
     try:
-        timezone = ZoneInfo(getenv("HOTEL_TIMEZONE", "UTC"))
-    except (ValueError, ZoneInfoNotFoundError):
-        raise HTTPException(status_code=500, detail="Hotel timezone is invalid") from None
-    return datetime.now(timezone).date()
+        return local_hotel_date()
+    except InvalidHotelTimezone as error:
+        raise HTTPException(status_code=500, detail=str(error)) from None
 
 
 def existing_booking_result(
@@ -203,9 +203,7 @@ def cancel_reservation(
 )
 def create_booking_request(
     booking: BookingInput,
-    idempotency_key: Annotated[
-        str, Header(alias="Idempotency-Key", min_length=1, max_length=255, pattern=r"\S")
-    ],
+    idempotency_key: IdempotencyKey,
     http_request: Request,
     response: Response,
     client_id: Annotated[str, Depends(get_authenticated_partner_id)],
@@ -238,6 +236,8 @@ def create_booking_request(
                 fields["replayed"] = True
             else:
                 fields["booking_request_id"] = booking_request.id
+                if booking_request.check_in < hotel_today():
+                    raise HTTPException(status_code=422, detail="check_in cannot be before the hotel's current date")
                 require_active_room_type(db, booking_request.room_type_id)
                 event = OutboxEvent(
                     event_type="booking.requested",

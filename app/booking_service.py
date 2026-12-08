@@ -1,6 +1,8 @@
 from collections.abc import Sequence
-from datetime import date
+from datetime import date, datetime
+from os import getenv
 from typing import Literal
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import BaseModel
 from sqlalchemy import select
@@ -15,6 +17,18 @@ class BookingRequestNotFound(LookupError):
 
 class ActiveRoomTypeNotFound(LookupError):
     pass
+
+
+class InvalidHotelTimezone(ValueError):
+    pass
+
+
+def hotel_today() -> date:
+    try:
+        timezone = ZoneInfo(getenv("HOTEL_TIMEZONE", "UTC"))
+    except (ValueError, ZoneInfoNotFoundError):
+        raise InvalidHotelTimezone("Hotel timezone is invalid") from None
+    return datetime.now(timezone).date()
 
 
 class BookingResult(BaseModel):
@@ -94,6 +108,14 @@ def record_booking_outcome(
     return event
 
 
+def reject_booking(db: Session, request: BookingRequest, reason: str) -> BookingResult:
+    request.status = "REJECTED"
+    request.rejection_reason = reason
+    record_booking_outcome(db, "booking.rejected", request.id, request.client_id, None)
+    db.flush()
+    return booking_result(request, reservation_id=None)
+
+
 def process_booking_request(db: Session, request_id: int) -> BookingResult:
     """Process a stored request in the caller's transaction, or return its current result."""
     request = lock_booking_request(db, request_id)
@@ -103,35 +125,29 @@ def process_booking_request(db: Session, request_id: int) -> BookingResult:
     try:
         require_active_room_type(db, request.room_type_id)
     except ActiveRoomTypeNotFound:
-        request.status = "REJECTED"
-        request.rejection_reason = "INACTIVE_ROOM_TYPE"
-        record_booking_outcome(db, "booking.rejected", request.id, request.client_id, None)
-        db.flush()
-        return booking_result(request, reservation_id=None)
+        return reject_booking(db, request, "INACTIVE_ROOM_TYPE")
 
     inventory = lock_inventory(db, request.room_type_id, request.check_in, request.check_out)
+    if request.check_in < hotel_today():
+        return reject_booking(db, request, "CHECK_IN_PASSED")
     nights = (request.check_out - request.check_in).days
-    reservation = None
     if len(inventory) != nights:
-        request.rejection_reason = "MISSING_INVENTORY"
-    elif any(row.capacity - row.reserved < request.quantity for row in inventory):
-        request.rejection_reason = "INSUFFICIENT_INVENTORY"
-    else:
-        for row in inventory:
-            row.reserved += request.quantity
-        reservation = Reservation(
-            booking_request_id=request.id,
-            room_type_id=request.room_type_id,
-            check_in=request.check_in,
-            check_out=request.check_out,
-            quantity=request.quantity,
-        )
-        db.add(reservation)
-        request.rejection_reason = None
+        return reject_booking(db, request, "MISSING_INVENTORY")
+    if any(row.capacity - row.reserved < request.quantity for row in inventory):
+        return reject_booking(db, request, "INSUFFICIENT_INVENTORY")
 
-    request.status = "CONFIRMED" if reservation is not None else "REJECTED"
+    for row in inventory:
+        row.reserved += request.quantity
+    reservation = Reservation(
+        booking_request_id=request.id,
+        room_type_id=request.room_type_id,
+        check_in=request.check_in,
+        check_out=request.check_out,
+        quantity=request.quantity,
+    )
+    db.add(reservation)
+    request.status = "CONFIRMED"
+    request.rejection_reason = None
     db.flush()
-    reservation_id = reservation.id if reservation is not None else None
-    event_type = "booking.confirmed" if reservation is not None else "booking.rejected"
-    record_booking_outcome(db, event_type, request.id, request.client_id, reservation_id)
-    return booking_result(request, reservation_id)
+    record_booking_outcome(db, "booking.confirmed", request.id, request.client_id, reservation.id)
+    return booking_result(request, reservation.id)

@@ -125,6 +125,18 @@ python -m app.booking_worker
 
 For an existing AWS standard queue, use its URL, configure Boto3 credentials through a profile or role, and omit the ElasticMQ endpoint and dummy credentials. The publisher requires `sqs:SendMessage`, and the worker requires `sqs:ReceiveMessage` and `sqs:DeleteMessage`.
 
+## Send a batch from the browser
+
+Start the credential-free console in PowerShell from the project root. The launcher uses the local PostgreSQL binaries and initializes a separate, temporary database with migrations, room types, and inventory. It binds to loopback and cleans up the database on normal shutdown.
+
+~~~powershell
+.\.venv\Scripts\python.exe -m app.local_demo
+~~~
+
+Open [the Booking Console](http://127.0.0.1:8001/demo), select a room type and stay dates, and choose a batch size from 1 to 20. The console defaults to five parallel requests. Select a request in the results panel to see its HTTP status, request ID, and response body. On Windows the launcher looks for PostgreSQL 18 under Program Files. Use `--postgres-bin` for a different installation.
+
+The local console uses a demo partner in its temporary database. The regular partner API still requires authentication. The launcher starts the API, publisher, and worker together and connects them through a local in-memory queue. A 202 shows that the API accepted the request. The page ranks each batch in API acceptance order and automatically displays each booking's latest outcome, including a reason for rejections. Expand **Manage room categories** to add a category or edit the nightly capacity of an existing one for today and the next 45 nights. Capacity cannot be reduced below any night's existing reservations. Each seeded room type starts with five rooms per night. Submit seven one-room bookings for the same unused dates to see five confirmations and two inventory rejections.
+
 ## Demo a worker outage and recovery
 
 Use fresh seed inventory with at least one available room for both nights. In the worker terminal, press **Ctrl+C** and wait for the worker to exit. Keep the API, publisher, database, and queue running. Run the following commands in the setup terminal from steps 2–4.
@@ -203,7 +215,7 @@ $cancelUrl = "$api/reservations/$($result.reservation_id)/cancel"
 ## API behavior
 
 - `GET /room-types` lists active room types. `GET /availability` returns the smallest unreserved capacity across the stay. Both are public. Check-in is inclusive and check-out is exclusive. Stays must be 1–30 nights. Unknown room types or missing nightly inventory return HTTP 404, and invalid inputs return HTTP 422.
-- `POST /booking-requests` takes `room_type_id`, `check_in`, `check_out`, and a positive integer `quantity`. It requires a nonblank `Idempotency-Key` of up to 255 characters. A new request returns HTTP 202, an identical retry returns HTTP 200, and a reused key with different details returns HTTP 409.
+- `POST /booking-requests` takes `room_type_id`, `check_in`, `check_out`, and a positive integer `quantity`. It requires a nonblank `Idempotency-Key` of up to 255 characters. A new request returns HTTP 202, an identical retry returns HTTP 200, and a reused key with different details returns HTTP 409. A new booking with check-in before today's date in the hotel's timezone returns HTTP 422. Same-day check-in is allowed. If check-in has passed by the time the worker processes a pending request, it records `CHECK_IN_PASSED` without changing inventory.
 - `GET /booking-requests/{request_id}` returns `PENDING`, `CONFIRMED`, `REJECTED`, or `NEEDS_REVIEW`. A rejected request has a reason such as `INSUFFICIENT_INVENTORY` and a null reservation ID. `GET /reservations/{reservation_id}` returns dates, quantity, status, and creation time for a confirmed or cancelled reservation.
 - `POST /reservations/{reservation_id}/cancel` takes no body. The first cancellation must occur before midnight at the start of check-in day in `HOTEL_TIMEZONE`. A first cancellation after the cutoff or a cancellation with inconsistent inventory returns HTTP 409. Repeating a successful cancellation returns HTTP 200, even after the cutoff. The original booking request remains `CONFIRMED`.
 - Booking and reservation routes require a partner bearer credential. Missing or invalid credentials return HTTP 401. A valid partner receives HTTP 404 for unknown records and records owned by another partner.
@@ -211,7 +223,7 @@ $cancelUrl = "$api/reservations/$($result.reservation_id)/cancel"
 ## Transactions, idempotency, and the outbox
 
 1. **Intake.** The API inserts a `PENDING` request and its `booking.requested` event together. The database enforces uniqueness on the partner and idempotency key. An identical retry uses the existing request and its current status. If intake fails before commit, the request and event roll back together.
-2. **Publication.** The publisher locks an unpublished request event with `FOR UPDATE SKIP LOCKED`, sends it, and records publication in PostgreSQL. A failed send becomes eligible again after ten seconds. A successful send followed by a failed database commit can cause a duplicate message. Repeated sends use the same stored outbox ID.
+2. **Publication.** The publisher locks a pending booking and its intake event with `FOR UPDATE SKIP LOCKED`. It retries an event that has never published after ten seconds. If a published event has gone five minutes without an attempt and its booking is still pending, the publisher sends it again with the same stored event ID. The publisher makes at most five recorded send attempts. When the final attempt's waiting period expires, the publisher moves a still-pending booking to `NEEDS_REVIEW`. An accepted send followed by a database rollback can still produce duplicate deliveries.
 3. **Processing.** The worker locks the booking request and then the nightly inventory rows in date order. A confirmation updates inventory, creates the reservation, and saves `booking.confirmed` in the same transaction. A rejection saves the reason and `booking.rejected` together. The worker acknowledges SQS after commit. A duplicate delivery returns the existing request outcome, so it can be acknowledged without reserving more rooms or adding an event.
 4. **Cancellation.** The API locks the reservation and affected inventory rows. It releases inventory, marks the reservation `CANCELLED`, and saves `booking.cancelled` in one transaction. A unique index permits one event per outcome type and request. Each outcome has a stored event ID, type, and timestamp. Its payload carries the booking request and partner IDs, and the reservation ID when one exists.
 
@@ -246,7 +258,13 @@ WHERE status = 'PENDING';
 
 An empty backlog returns zero requests and a null oldest age. A rising count and increasing oldest age suggest that intake is outpacing completed processing. Check the publisher and worker logs to locate the delay.
 
-## Recover requests from a dead-letter queue
+## Recover bookings that need review
+
+Migration `0008_backfill_pending_bookings` creates missing intake events for legacy pending requests. The publisher can send them normally after upgrade.
+
+If publication attempts are exhausted, the publisher logs the request and event IDs and moves the request to `NEEDS_REVIEW`. Use `python -m app.booking_recovery inspect <request-id>` to check the stored `booking.requested` event and its attempt history. After correcting the cause, run `python -m app.booking_recovery replay <request-id> <event-id>`. This works when the original queue message is gone.
+
+### Recover requests from a dead-letter queue
 
 Create a standard dead-letter queue named `booking-requests-dlq` in the same AWS account and Region as the source queue. In the source queue's SQS configuration, select the dead-letter queue and set **Maximum receives to 5** (`maxReceiveCount`). For the demo, use four days of retention on the source and 14 days on the DLQ. Standard SQS retention counts from the original enqueue time. Watch the DLQ's `ApproximateNumberOfMessagesVisible` metric to detect messages that need attention. [AWS dead-letter queue setup](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/sqs-dead-letter-queues.html)
 
@@ -268,7 +286,7 @@ A room with insufficient capacity is a business rejection. The worker commits `R
 
 4. After verifying a committed `CONFIRMED` or `REJECTED` result, delete the corresponding DLQ message. Keep it for investigation if recovery fails. Inspect each message individually so unrelated bookings stay in the DLQ.
 
-An unpublished outbox event has yet to reach SQS, so the source queue's retry limit does not apply to it. Use `inspect` to check `published_at`, `attempt_count`, and `last_error`. The publisher keeps retrying the event while the operator resolves the publication problem.
+Inspect `published_at`, `attempt_count`, and `last_error` to distinguish delivery failures from a published event with no completed booking.
 
 ## Run the tests
 
@@ -314,6 +332,6 @@ The demo queue is in memory, so stopping its `--rm` container removes the queue 
 
 ## Verification
 
-- **Verified on Windows.** Fresh Python 3.13 virtual environment, PowerShell activation, dependency installation, migration upgrade and revision check, both seeds, partner provisioning, database readiness, API requests, a backlog query, and the full test suite (102 passed, including the 100-request overbooking test).
+- **Verified on Windows.** Fresh Python 3.13 virtual environment, PowerShell activation, dependency installation, migration upgrade and revision check, both seeds, partner provisioning, database readiness, API requests, a backlog query, and the full test suite (107 passed, including the 100-request overbooking test).
 - **Observed outage and recovery.** Temporary PostgreSQL 18 and the [standalone ElasticMQ 1.6.15 release](https://github.com/softwaremill/elasticmq/releases/tag/v1.6.15) hosted the real API, publisher, and worker. With the worker process stopped, booking 2 returned HTTP 202 and stayed `PENDING` after publication. A retry returned HTTP 200 for booking 2. After restart it became `CONFIRMED` with reservation 2. Repeated cancellation produced one cancellation event. The test stopped the worker process directly and shortened queue visibility to exercise redelivery quickly.
 - **Unverified here.** Docker Desktop and Compose startup, container stop and volume behavior, PostgreSQL 16 in Docker, the interactive Ctrl+C shutdown, and real AWS SQS/DLQ operations. The development database and its persistent volume were left untouched.

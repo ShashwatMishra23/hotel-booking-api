@@ -1,13 +1,18 @@
 import json
 from datetime import date, datetime, timezone
+from unittest.mock import Mock
 from uuid import uuid4
 
 import boto3
 import pytest
 from botocore.stub import Stubber
+from sqlalchemy import select
+from sqlalchemy.orm import sessionmaker
 
-from app.models import BookingRequest, OutboxEvent, Partner, RoomType
-from app.outbox_publisher import RETRY_DELAY, publish_next_event
+from app.booking_recovery import replay_booking
+from app.booking_worker import process_message
+from app.models import BookingRequest, DailyInventory, OutboxEvent, Partner, Reservation, RoomType
+from app.outbox_publisher import MAX_PUBLISH_ATTEMPTS, RECONCILE_DELAY, RETRY_DELAY, publish_next_event
 
 QUEUE_URL = "https://sqs.us-east-1.amazonaws.com/123456789012/booking-requests"
 
@@ -63,7 +68,7 @@ def send_params(outbox_event):
     }
 
 
-def test_publishes_only_unpublished_booking_events(db_session, outbox_event, stubbed_sqs):
+def test_skips_fresh_publications_and_unrelated_events(db_session, outbox_event, stubbed_sqs):
     sqs, stub = stubbed_sqs
     unrelated_event = OutboxEvent(
         event_type="booking.reviewed",
@@ -139,3 +144,67 @@ def test_resends_same_event_after_send_succeeds_and_transaction_rolls_back(db_se
     db_session.refresh(outbox_event)
     assert outbox_event.published_at is not None
     assert outbox_event.attempt_count == 1
+
+
+def test_republishes_lost_delivery_and_deduplicates_late_original(db_session, outbox_event, stubbed_sqs):
+    sqs, stub = stubbed_sqs
+    booking = db_session.get(BookingRequest, outbox_event.booking_request_id)
+    request_id = booking.id
+    inventory = DailyInventory(room_type_id=booking.room_type_id, stay_date=booking.check_in, capacity=1)
+    db_session.add(inventory)
+    params = send_params(outbox_event)
+    stub.add_response("send_message", {"MessageId": "original"}, params)
+    stub.add_response("send_message", {"MessageId": "replacement"}, params)
+
+    # The first send succeeds, then its delivery disappears while the worker is down.
+    assert publish_next_event(db_session, sqs, QUEUE_URL)
+    assert not publish_next_event(db_session, sqs, QUEUE_URL)
+    outbox_event.last_attempt_at = outbox_event.published_at = datetime.now(timezone.utc) - RECONCILE_DELAY
+    assert publish_next_event(db_session, sqs, QUEUE_URL)
+    assert outbox_event.attempt_count == 2
+    db_session.flush()
+
+    sessions = sessionmaker(bind=db_session.get_bind(), join_transaction_mode="create_savepoint")
+    for receipt_handle in ("replacement", "original"):
+        stub.add_response("delete_message", {}, {"QueueUrl": QUEUE_URL, "ReceiptHandle": receipt_handle})
+        process_message(sessions, sqs, QUEUE_URL, {
+            "ReceiptHandle": receipt_handle,
+            "Body": params["MessageBody"],
+        })
+
+    db_session.refresh(booking)
+    db_session.refresh(inventory)
+    assert booking.status == "CONFIRMED"
+    assert inventory.reserved == 1
+    db_session.scalars(select(Reservation).where(Reservation.booking_request_id == request_id)).one()
+    assert db_session.scalars(
+        select(OutboxEvent.event_type).where(OutboxEvent.booking_request_id == request_id).order_by(OutboxEvent.id)
+    ).all() == ["booking.requested", "booking.confirmed"]
+    outbox_event.last_attempt_at = outbox_event.published_at = datetime.now(timezone.utc) - RECONCILE_DELAY
+    assert not publish_next_event(db_session, sqs, QUEUE_URL)
+
+
+@pytest.mark.parametrize("send_succeeds", [True, False])
+def test_exhausted_publications_are_recoverable_without_dlq(db_session, outbox_event, caplog, send_succeeds):
+    sqs = Mock()
+    if not send_succeeds:
+        from botocore.exceptions import EndpointConnectionError
+
+        sqs.send_message.side_effect = EndpointConnectionError(endpoint_url="https://example.test")
+    booking = db_session.get(BookingRequest, outbox_event.booking_request_id)
+    db_session.add(DailyInventory(room_type_id=booking.room_type_id, stay_date=booking.check_in, capacity=1))
+
+    for _ in range(MAX_PUBLISH_ATTEMPTS):
+        assert publish_next_event(db_session, sqs, QUEUE_URL)
+        assert booking.status == "PENDING"
+        delay = RECONCILE_DELAY if send_succeeds else RETRY_DELAY
+        outbox_event.last_attempt_at = datetime.now(timezone.utc) - delay
+        if send_succeeds:
+            outbox_event.published_at = outbox_event.last_attempt_at
+
+    assert publish_next_event(db_session, sqs, QUEUE_URL)
+    assert booking.status == "NEEDS_REVIEW"
+    assert not publish_next_event(db_session, sqs, QUEUE_URL)
+    assert sqs.send_message.call_count == outbox_event.attempt_count == MAX_PUBLISH_ATTEMPTS
+    assert f"event {outbox_event.id}" in caplog.text
+    assert replay_booking(db_session, booking.id, outbox_event.id).status == "CONFIRMED"

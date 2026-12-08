@@ -1,4 +1,4 @@
-"""Inspect and recover a booking request identified in the dead-letter queue."""
+"""Inspect a booking request and recover it from its stored intake event."""
 
 import argparse
 import json
@@ -77,7 +77,7 @@ def replay_booking(db: Session, request_id: int, event_id: int) -> BookingResult
     request = lock_booking_request(db, request_id)
     verify_booking_event(db, request_id, event_id)
     if request.status == "PENDING":
-        raise RecoveryError("Confirm the failed message in the dead-letter queue and mark the booking for review first.")
+        raise RecoveryError("Mark the pending booking for review before replaying it.")
     if request.status != "NEEDS_REVIEW":
         return stored_booking_result(db, request)
 
