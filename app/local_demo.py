@@ -2,7 +2,6 @@
 
 import argparse
 import os
-from datetime import timedelta
 from pathlib import Path
 from secrets import token_urlsafe
 from shutil import which
@@ -49,7 +48,6 @@ def main() -> None:
         try:
             os.environ["DATABASE_URL"] = f"postgresql+psycopg://postgres:{password}@127.0.0.1:{database_port}/postgres"
             run([sys.executable, "-m", "alembic", "upgrade", "head"], check=True)
-            run([sys.executable, "-m", "app.seed"], check=True)
             serve_console(args.port)
         finally:
             run([*server, "-w", "-m", "fast", "stop"], check=True)
@@ -58,21 +56,15 @@ def main() -> None:
 def serve_console(port: int) -> None:
     import uvicorn
 
-    from app.booking_service import hotel_today
     from app.booking_worker import poll_messages
-    from app.console import DEMO_DAYS_AHEAD, DEMO_PARTNER_ID
     from app.database import get_session_factory
+    from app.demo_seed import seed_console
     from app.local_queue import LocalQueue
     from app.main import app
-    from app.models import Partner
     from app.outbox_publisher import publish_events
-    from app.seed_inventory import seed_inventory
 
-    first_night = hotel_today()
+    seed_console()
     sessions = get_session_factory()
-    with sessions.begin() as db:
-        db.add(Partner(id=DEMO_PARTNER_ID))
-        seed_inventory(db, first_night, first_night + timedelta(days=DEMO_DAYS_AHEAD), capacity=5)
     app.state.console_origin = f"http://127.0.0.1:{port}"
     stop = Event()
     queue = LocalQueue()

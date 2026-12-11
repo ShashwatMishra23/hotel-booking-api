@@ -11,12 +11,16 @@ from app.database import get_session_factory
 from app.models import DailyInventory, RoomType
 
 
-def seed_inventory(session: Session, start_date: date, end_date: date, capacity: int) -> None:
+def seed_inventory(
+    session: Session, start_date: date, end_date: date, capacity: int, *, room_type_id: int | None = None
+) -> None:
     # Generate one row per room type and night, including the final night.
     day_offset = func.generate_series(0, (end_date - start_date).days).column_valued(
         "day_offset", joins_implicitly=True
     )
     rows = select(RoomType.id, literal(start_date, Date) + day_offset, literal(capacity))
+    if room_type_id is not None:
+        rows = rows.where(RoomType.id == room_type_id)
     statement = (
         insert(DailyInventory)
         .from_select(["room_type_id", "stay_date", "capacity"], rows)

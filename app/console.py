@@ -41,7 +41,12 @@ def require_local_console(request: Request) -> str:
     origin = getattr(request.app.state, "console_origin", None)
     if origin is None:
         raise HTTPException(status_code=503, detail="Start the local console with python -m app.local_demo.")
-    if request.client is None or request.client.host != "127.0.0.1" or str(request.base_url).rstrip("/") != origin:
+    docker_bridge = getattr(request.app.state, "console_through_docker", False)
+    if (
+        request.client is None
+        or (request.client.host != "127.0.0.1" and not docker_bridge)
+        or str(request.base_url).rstrip("/") != origin
+    ):
         raise HTTPException(status_code=403, detail="The console requires its local address.")
     return origin
 

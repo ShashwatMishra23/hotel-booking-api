@@ -16,9 +16,23 @@ flowchart LR
     worker -->|Commits outcome, inventory and outbox event| db
 ~~~
 
-The API, publisher, and worker run as separate Python processes. The project's Compose file runs PostgreSQL only. Outcome events stay in PostgreSQL and the publisher forwards only `booking.requested`.
+The API, publisher, and worker run as separate Python processes. Compose runs the API and frontend, PostgreSQL, ElasticMQ, a publisher, and a worker. Outcome events stay in PostgreSQL and the publisher forwards only `booking.requested`.
 
-## Windows PowerShell setup
+## Start the full demo with Docker Compose
+
+With Docker Desktop running in Linux container mode, run this from the project root:
+
+~~~powershell
+docker compose up --build -d
+~~~
+
+Open [the Booking Console](http://127.0.0.1:8081/demo) after the API becomes healthy. The frontend is served by the API. The init service applies migrations, seeds the demo inventory, and waits for the local ElasticMQ queue before the API, publisher, and worker start. The console uses the demo partner when opened at the published loopback address. The partner API continues to require bearer credentials.
+
+Compose can start with its development defaults. An existing `.env` can override the PostgreSQL settings and hotel timezone. Use `BOOKING_HTTP_PORT` or `BOOKING_DB_PORT` to change the default ports 8081 and 5433. Both published ports bind to `127.0.0.1`. The queue uses a private Compose address and requires no AWS account.
+
+Use `docker compose ps -a` to check startup and `docker compose logs init api publisher worker` to inspect service logs. The init container is expected to exit successfully. Run `docker compose down` to stop the demo while keeping PostgreSQL data. ElasticMQ keeps messages in memory and recreates the queue on startup.
+
+## Run the services manually in Windows PowerShell
 
 The commands below use Python 3.13, the version used for verification. You also need PowerShell, Docker Desktop with Docker Compose v2, and free loopback ports 5433 for PostgreSQL, 8000 for the API, and 9324 for ElasticMQ. Start Docker Desktop and run commands from the repository root.
 
